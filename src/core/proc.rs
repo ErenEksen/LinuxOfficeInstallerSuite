@@ -111,7 +111,7 @@ impl Cmd {
             .join(" ")
     }
 
-    fn command(&self) -> Command {
+    pub fn command(&self) -> Command {
         let mut c = Command::new(&self.program);
         c.args(&self.args);
         for k in &self.env_remove {
@@ -149,12 +149,7 @@ fn program_name(cmd: &Cmd) -> String {
 /// Run `cmd` in its own process group. Every stdout/stderr line goes to `on_line` and the
 /// log. Cancelling kills the whole process group. Returns the output even for a non-zero
 /// exit; use [`run_checked`] to turn that into an error.
-pub fn run(
-    cmd: &Cmd,
-    log: Option<&OpLog>,
-    on_line: &mut dyn FnMut(Stream, &str),
-    cancel: &Cancel,
-) -> Result<Output, ProcError> {
+pub fn run(cmd: &Cmd, log: Option<&OpLog>, on_line: &mut dyn FnMut(Stream, &str), cancel: &Cancel) -> Result<Output, ProcError> {
     if let Some(l) = log {
         l.line(&format!("$ {}", cmd.display()));
     }
@@ -359,7 +354,17 @@ mod tests {
         let start = Instant::now();
         // The grandchild `sleep` must die too.
         let script = format!("sleep 30 & echo $! > {}; echo started; wait", pidfile.display());
-        let err = run(&sh(&script), None, &mut |_, l| if l == "started" { c2.cancel() }, &cancel).unwrap_err();
+        let err = run(
+            &sh(&script),
+            None,
+            &mut |_, l| {
+                if l == "started" {
+                    c2.cancel()
+                }
+            },
+            &cancel,
+        )
+        .unwrap_err();
         assert!(matches!(err, ProcError::Cancelled));
         assert!(start.elapsed() < Duration::from_secs(10));
         let pid: i32 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();

@@ -4,24 +4,6 @@ use serde::{Deserialize, Serialize};
 
 use super::plans::{Channel, Plan};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum Edition {
-    #[default]
-    #[serde(rename = "64")]
-    X64,
-    #[serde(rename = "32")]
-    X86,
-}
-
-impl Edition {
-    pub fn odt_value(self) -> &'static str {
-        match self {
-            Edition::X64 => "64",
-            Edition::X86 => "32",
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum OfficeApp {
@@ -109,7 +91,6 @@ impl DisplayLevel {
 #[serde(default)]
 pub struct DeploymentConfig {
     pub plan: Plan,
-    pub edition: Edition,
     pub channel: Channel,
     /// Apps to install; every other app becomes an `<ExcludeApp>`.
     pub apps: Vec<OfficeApp>,
@@ -126,7 +107,6 @@ impl Default for DeploymentConfig {
     fn default() -> Self {
         Self {
             plan: Plan::default(),
-            edition: Edition::default(),
             channel: Channel::default(),
             apps: OfficeApp::ALL.into_iter().filter(|a| a.default_selected()).collect(),
             match_os: true,
@@ -206,10 +186,8 @@ impl DeploymentConfig {
         let channel = self.plan.effective_channel(self.channel).odt_name();
         let result: std::io::Result<()> = (|| {
             w.create_element("Configuration").write_inner_content(|w| {
-                let mut add = w
-                    .create_element("Add")
-                    .with_attribute(("OfficeClientEdition", self.edition.odt_value()))
-                    .with_attribute(("Channel", channel));
+                let mut add =
+                    w.create_element("Add").with_attribute(("OfficeClientEdition", "64")).with_attribute(("Channel", channel));
                 if let Some(s) = source {
                     add = add
                         .with_attribute(("SourcePath", s.path))
@@ -217,30 +195,27 @@ impl DeploymentConfig {
                         .with_attribute(("AllowCdnFallback", "TRUE"));
                 }
                 add.write_inner_content(|w| {
-                    w.create_element("Product").with_attribute(("ID", self.plan.product_id())).write_inner_content(
-                        |w| {
-                            for (id, fallback) in self.language_elements() {
-                                let mut e = w.create_element("Language").with_attribute(("ID", id.as_str()));
-                                if let Some(f) = fallback {
-                                    e = e.with_attribute(("Fallback", f));
-                                }
-                                e.write_empty()?;
+                    w.create_element("Product").with_attribute(("ID", self.plan.product_id())).write_inner_content(|w| {
+                        for (id, fallback) in self.language_elements() {
+                            let mut e = w.create_element("Language").with_attribute(("ID", id.as_str()));
+                            if let Some(f) = fallback {
+                                e = e.with_attribute(("Fallback", f));
                             }
-                            for id in self.excluded_ids() {
-                                w.create_element("ExcludeApp").with_attribute(("ID", id)).write_empty()?;
-                            }
-                            Ok(())
-                        },
-                    )?;
+                            e.write_empty()?;
+                        }
+                        for id in self.excluded_ids() {
+                            w.create_element("ExcludeApp").with_attribute(("ID", id)).write_empty()?;
+                        }
+                        Ok(())
+                    })?;
                     Ok(())
                 })?;
                 w.create_element("Display")
                     .with_attribute(("Level", self.display_level.odt_value()))
                     .with_attribute(("AcceptEULA", "TRUE"))
                     .write_empty()?;
-                let updates = w
-                    .create_element("Updates")
-                    .with_attribute(("Enabled", if self.updates_enabled { "TRUE" } else { "FALSE" }));
+                let updates =
+                    w.create_element("Updates").with_attribute(("Enabled", if self.updates_enabled { "TRUE" } else { "FALSE" }));
                 if self.updates_enabled {
                     updates.with_attribute(("Channel", channel)).write_empty()?;
                 } else {
@@ -265,41 +240,23 @@ impl DeploymentConfig {
     }
 }
 
-/// The edition of an Office installation already in the prefix, read from the
-/// `ClickToRun\Configuration` `Platform` value in `system.reg` (no Wine process needed).
-pub fn installed_edition(system_reg: &str) -> Option<Edition> {
+/// Refuse legacy installations before making any changes to their prefix.
+pub fn check_architecture(prefix: &std::path::Path) -> Result<(), String> {
+    const MESSAGE: &str = "This prefix has an incompatible Office installation. Only 64-bit Office is supported. Back up your files before resetting the prefix.";
+    let legacy = prefix.join("drive_c/Program Files (x86)/Microsoft Office/root/Office16");
+    if legacy.is_dir() && super::detect::App::ALL.into_iter().any(|app| super::detect::find_exe(&legacy, app).is_some()) {
+        return Err(MESSAGE.into());
+    }
+    let reg = std::fs::read_to_string(prefix.join("system.reg")).unwrap_or_default();
     let mut in_key = false;
-    for line in system_reg.lines() {
+    for line in reg.lines() {
         if line.starts_with('[') {
             in_key = line.to_ascii_lowercase().starts_with(r"[software\\microsoft\\office\\clicktorun\\configuration]");
-            continue;
-        }
-        if in_key && let Some(v) = line.strip_prefix("\"Platform\"=") {
-            return match v.trim().trim_matches('"').to_ascii_lowercase().as_str() {
-                "x64" => Some(Edition::X64),
-                "x86" => Some(Edition::X86),
-                _ => None,
-            };
+        } else if in_key && line.trim().eq_ignore_ascii_case(r#""Platform"="x86""#) {
+            return Err(MESSAGE.into());
         }
     }
-    None
-}
-
-pub fn installed_edition_in(prefix: &std::path::Path) -> Option<Edition> {
-    std::fs::read_to_string(prefix.join("system.reg")).ok().and_then(|t| installed_edition(&t))
-}
-
-/// Block a configuration whose architecture differs from the Office already installed.
-pub fn check_architecture(cfg: &DeploymentConfig, installed: Option<Edition>) -> Result<(), String> {
-    match installed {
-        Some(e) if e != cfg.edition => Err(format!(
-            "Office is already installed in this prefix as {}-bit. Mixed 32-bit and 64-bit installations are not \
-             supported. Choose {}-bit, or use Reset prefix in Settings to start over.",
-            e.odt_value(),
-            e.odt_value()
-        )),
-        _ => Ok(()),
-    }
+    Ok(())
 }
 
 /// Write the rendered XML to `~/.msoffice/Configuration.xml` and `C:\Configuration.xml` in
@@ -330,12 +287,7 @@ mod tests {
         assert_eq!(xml, golden(name), "{name}");
         // Well-formed: quick-xml reads it back without errors.
         let mut r = quick_xml::Reader::from_str(&xml);
-        loop {
-            match r.read_event().unwrap() {
-                quick_xml::events::Event::Eof => break,
-                _ => {}
-            }
-        }
+        while r.read_event().unwrap() != quick_xml::events::Event::Eof {}
         for forbidden in ["PIDKEY", "AUTOACTIVATE", "KMS", "Property"] {
             assert!(!xml.to_ascii_uppercase().contains(&forbidden.to_ascii_uppercase()), "{name} contains {forbidden}");
         }
@@ -397,7 +349,6 @@ mod tests {
     #[test]
     fn advanced_and_languages() {
         let cfg = DeploymentConfig {
-            edition: Edition::X86,
             match_os: false,
             languages: vec!["de-DE".into(), "en-us".into(), "de-de".into()],
             updates_enabled: true,
@@ -406,7 +357,7 @@ mod tests {
             ..Default::default()
         };
         let xml = cfg.render();
-        assert!(xml.contains("OfficeClientEdition=\"32\""));
+        assert!(xml.contains("OfficeClientEdition=\"64\""));
         assert!(xml.contains("<Language ID=\"de-de\" />\n      <Language ID=\"en-us\" />"));
         assert!(!xml.contains("MatchOS"));
         assert!(xml.contains("<Updates Enabled=\"TRUE\" Channel=\"Current\" />"));
@@ -434,13 +385,20 @@ mod tests {
     #[test]
     fn architecture_guard() {
         let reg = "WINE REGISTRY Version 2\n\n[Software\\\\Microsoft\\\\Office\\\\ClickToRun\\\\Configuration] 1792418703\n#time=1dc\n\"CDNBaseUrl\"=\"http://officecdn.microsoft.com/pr/x\"\n\"Platform\"=\"x64\"\n\n[Software\\\\Other]\n\"Platform\"=\"x86\"\n";
-        assert_eq!(installed_edition(reg), Some(Edition::X64));
-        assert_eq!(installed_edition("WINE REGISTRY Version 2\n"), None);
-        let x86 = DeploymentConfig { edition: Edition::X86, ..Default::default() };
-        let err = check_architecture(&x86, installed_edition(reg)).unwrap_err();
-        assert!(err.contains("Mixed 32-bit and 64-bit"));
-        assert!(check_architecture(&DeploymentConfig::default(), installed_edition(reg)).is_ok());
-        assert!(check_architecture(&x86, None).is_ok());
+        let tmp = tempfile::tempdir().unwrap();
+        let sys = tmp.path().join("system.reg");
+        let dir = tmp.path().join("drive_c/Program Files (x86)/Microsoft Office/root/Office16");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&sys, reg).unwrap();
+        assert!(check_architecture(tmp.path()).is_ok());
+        std::fs::write(&sys, reg.replace("x64", "x86")).unwrap();
+        assert!(check_architecture(tmp.path()).is_err());
+        std::fs::remove_file(sys).unwrap();
+        std::fs::write(dir.join("winword.exe"), []).unwrap();
+        assert!(check_architecture(tmp.path()).is_err());
+        let legacy: DeploymentConfig = toml::from_str("edition = \"32\"").unwrap();
+        assert!(legacy.render().contains("OfficeClientEdition=\"64\""));
+        assert!(!toml::to_string(&legacy).unwrap().contains("edition"));
     }
 
     #[test]

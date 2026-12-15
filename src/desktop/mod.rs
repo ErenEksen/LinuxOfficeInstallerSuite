@@ -31,9 +31,9 @@ pub fn install_office_integration(
 ) -> io::Result<IntegrationReport> {
     let office16 = detect::office16_dir(&paths.prefix())
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no Office installation found in the prefix"))?;
-    launcher::install(paths, detect::office16_windows_path(&office16))?;
     let mut ledger = Ledger::load(&paths.ledger_file());
     crate::identity::install(paths, &mut ledger)?;
+    launcher::install(paths)?;
     let mut report = IntegrationReport::default();
     for &app in apps {
         let exe = detect::find_exe(&office16, app);
@@ -54,11 +54,12 @@ pub fn install_office_integration(
 
 /// Rewrite one launcher (Office apps page: Recreate launcher).
 pub fn recreate_launcher(paths: &Paths, app: App, cancel: &Cancel) -> io::Result<()> {
+    let _guard = crate::core::operation::exclusive(paths)?;
     let office16 = detect::office16_dir(&paths.prefix())
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no Office installation found in the prefix"))?;
-    launcher::install(paths, detect::office16_windows_path(&office16))?;
     let mut ledger = Ledger::load(&paths.ledger_file());
     crate::identity::install(paths, &mut ledger)?;
+    launcher::install(paths)?;
     entries::install(paths, &mut ledger, app, detect::find_exe(&office16, app).as_deref(), cancel)?;
     refresh_databases(paths);
     Ok(())
@@ -67,6 +68,7 @@ pub fn recreate_launcher(paths: &Paths, app: App, cancel: &Cancel) -> io::Result
 /// Start an app through the wrapper, detached from this process.
 pub fn launch(paths: &Paths, app: App, files: &[&Path]) -> io::Result<()> {
     use std::os::unix::process::CommandExt;
+    let _guard = crate::core::operation::launch(paths)?;
     std::process::Command::new(paths.launch_wrapper())
         .arg(app.id())
         .args(files)
@@ -81,7 +83,7 @@ pub fn launch(paths: &Paths, app: App, files: &[&Path]) -> io::Result<()> {
 /// Remove every Office launcher, icon and default-handler change recorded in the ledger.
 pub fn remove_office_integration(paths: &Paths) -> io::Result<()> {
     let mut ledger = Ledger::load(&paths.ledger_file());
-    mime::restore_defaults(&paths.mimeapps(), &mut ledger)?;
+    mime::restore_defaults(&paths.mimeapps(), &mut ledger, true)?;
     ledger.remove_category(Category::Office)?;
     refresh_databases(paths);
     Ok(())
@@ -109,25 +111,35 @@ mod live {
 
     const DOCX: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 
-    fn query() -> String {
-        capture(&Cmd::new("xdg-mime").args(["query", "default", DOCX])).unwrap().1.trim().to_string()
-    }
-
     #[test]
     #[ignore]
     fn live_mime_default_changes_and_is_restored() {
-        let paths = Paths::from_env();
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::for_home(home.path());
+        paths.ensure_layout().unwrap();
+        let query = || {
+            let cmd = Cmd::new("xdg-mime")
+                .env("HOME", &paths.home)
+                .env("XDG_CONFIG_HOME", &paths.xdg_config_home)
+                .env("XDG_DATA_HOME", &paths.xdg_data_home)
+                .env("XDG_CONFIG_DIRS", home.path().join("config"))
+                .env("XDG_DATA_DIRS", home.path().join("data"))
+                .env("XDG_CURRENT_DESKTOP", "generic")
+                .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+                .args(["query", "default", DOCX]);
+            let (status, out) = capture(&cmd).unwrap();
+            assert!(status.success(), "{out}");
+            out.trim().to_string()
+        };
         let apps = paths.applications();
         std::fs::create_dir_all(&apps).unwrap();
+        std::fs::create_dir_all(&paths.xdg_config_home).unwrap();
         let other = apps.join("lois-test-writer.desktop");
-        std::fs::write(&other, "[Desktop Entry]\nType=Application\nName=Test Writer\nExec=true %F\nMimeType=application/vnd.openxmlformats-officedocument.wordprocessingml.document;\n").unwrap();
-        let (st, _) = capture(&Cmd::new("xdg-mime").args(["default", "lois-test-writer.desktop", DOCX])).unwrap();
-        assert!(st.success());
+        std::fs::write(&other, "[Desktop Entry]\nType=Application\nName=Test Writer\nExec=/usr/bin/true %F\nMimeType=application/vnd.openxmlformats-officedocument.wordprocessingml.document;\n").unwrap();
+        std::fs::write(paths.mimeapps(), mime::edit_default("", DOCX, Some("lois-test-writer.desktop"))).unwrap();
         assert_eq!(query(), "lois-test-writer.desktop");
-
-        // xdg-mime ignores a default whose Exec binary does not exist, so the wrapper must be there.
-        let had_wrapper = launcher::exists(&paths);
-        launcher::install(&paths, r"C:\Program Files\Microsoft Office\root\Office16").unwrap();
+        crate::identity::install_helper(&paths).unwrap();
+        launcher::install(&paths).unwrap();
         let mut ledger = Ledger::load(&paths.ledger_file());
         entries::install(&paths, &mut ledger, App::Word, None, &Cancel::new()).unwrap();
         mime::apply_defaults(&paths.mimeapps(), &mut ledger, &entries::desktop_id(App::Word), App::Word.mime_types()).unwrap();
@@ -138,13 +150,5 @@ mod live {
         eprintln!("after removal: {}", query());
         assert_eq!(query(), "lois-test-writer.desktop");
         assert!(!entries::entry_path(&paths, App::Word).exists());
-
-        std::fs::remove_file(&other).unwrap();
-        if !had_wrapper {
-            std::fs::remove_file(paths.launch_wrapper()).unwrap();
-        }
-        let text = std::fs::read_to_string(paths.mimeapps()).unwrap_or_default();
-        let cleaned = mime::edit_default(&text, DOCX, None);
-        std::fs::write(paths.mimeapps(), cleaned).unwrap();
     }
 }

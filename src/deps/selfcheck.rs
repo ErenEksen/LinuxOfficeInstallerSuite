@@ -55,7 +55,10 @@ pub fn run_selfcheck(
         let _ = std::fs::create_dir_all(parent);
     }
     let boot = with_env(wine.wine(["wineboot", "-u"]).env("WINEDLLOVERRIDES", "winemenubuilder.exe=d;mscoree=d;mshtml=d"));
-    let out = run(&boot, log, on_line, cancel).map_err(|e| proc_err(e, |detail| SelfCheckError::Boot { detail }))?;
+    let out = run(&boot, log, on_line, cancel).map_err(|e| {
+        wine.kill_all();
+        proc_err(e, |detail| SelfCheckError::Boot { detail })
+    })?;
     let _ = run(&with_env(wine.wineserver_wait()), log, on_line, cancel);
     if !out.status.success() || !wine.syswow64().join("reg.exe").exists() {
         let detail = out.tail(30);
@@ -88,6 +91,31 @@ pub fn run_selfcheck(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn failed_boot_stops_only_the_scratch_prefix() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        for (name, script) in [
+            (
+                "wine",
+                r#"[ "$1" = --version ] || exit 1
+echo wine-11.0"#,
+            ),
+            ("wineserver", r#"echo "$1 $WINEPREFIX" >> "$0.calls""#),
+        ] {
+            let path = bin.join(name);
+            fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let scratch = tmp.path().join("scratch");
+        let result = run_selfcheck(tmp.path(), &scratch, &[], None, &mut |_, _| {}, &Cancel::new());
+        assert!(matches!(result, Err(SelfCheckError::Boot { .. })));
+        assert_eq!(fs::read_to_string(bin.join("wineserver.calls")).unwrap(), format!("-w {0}\n-k {0}\n", scratch.display()));
+    }
 
     /// Needs an extracted runner: `LOIS_TEST_RUNNER=/path/to/soda cargo test -- --ignored selfcheck`.
     fn test_runner() -> Option<PathBuf> {

@@ -60,13 +60,8 @@ pub fn extract(exe: &Path, work: &Path, cancel: &Cancel) -> Option<Vec<(u32, Pat
     let (ico_dir, png_dir) = (work.join("ico"), work.join("png"));
     std::fs::create_dir_all(&ico_dir).ok()?;
     std::fs::create_dir_all(&png_dir).ok()?;
-    run_checked(
-        &Cmd::new("wrestool").args(["-x", "-t", "14", "-o"]).arg(&ico_dir).arg(exe),
-        None,
-        &mut |_, _| {},
-        cancel,
-    )
-    .ok()?;
+    run_checked(&Cmd::new("wrestool").args(["-x", "-t", "14", "-o"]).arg(&ico_dir).arg(exe), None, &mut |_, _| {}, cancel)
+        .ok()?;
     let mut icos: Vec<PathBuf> = std::fs::read_dir(&ico_dir).ok()?.flatten().map(|e| e.path()).collect();
     icos.sort_by_key(|p| resource_key(&p.file_name().unwrap_or_default().to_string_lossy()));
     let ico = icos.first()?;
@@ -119,9 +114,9 @@ pub fn install_app_icon(
     cancel: &Cancel,
 ) -> io::Result<IconSource> {
     let work = paths.cache().join(format!("work-icon-{icon_name}"));
-    let extracted = exe.and_then(|e| extract(e, &work, cancel)).and_then(|list| {
-        list.into_iter().map(|(s, p)| std::fs::read(p).ok().map(|b| (s, b))).collect::<Option<Vec<_>>>()
-    });
+    let extracted = exe
+        .and_then(|e| extract(e, &work, cancel))
+        .and_then(|list| list.into_iter().map(|(s, p)| std::fs::read(p).ok().map(|b| (s, b))).collect::<Option<Vec<_>>>());
     let _ = std::fs::remove_dir_all(&work);
     let (pngs, source) = match extracted {
         Some(p) if !p.is_empty() => (p, IconSource::Extracted),

@@ -8,13 +8,13 @@ use std::sync::{Arc, Mutex};
 
 use slint::{ComponentHandle, Image, ModelRc, SharedString, VecModel, Weak};
 
-use crate::core::config::{Config, SharedConfig, ThemePref};
+use crate::core::config::{Config, GraphicsDriver, Runtime, SharedConfig, ThemePref};
 use crate::core::paths::Paths;
 use crate::core::proc::OpLog;
 use crate::core::{Cancel, selfinstall};
 use crate::deps::{self, DepReport, install::RepoStatus, os_release::SupportLevel};
 use crate::desktop;
-use crate::office::config_xml::{self, DeploymentConfig, DisplayLevel, Edition, OfficeApp};
+use crate::office::config_xml::{self, DeploymentConfig, DisplayLevel, OfficeApp};
 use crate::office::detect::{self, App};
 use crate::office::pipeline::{self, Event, Options, Outcome, Stage, Status};
 use crate::office::plans::{Channel, PLAN_WARNING, Plan};
@@ -59,14 +59,46 @@ struct Ctx {
 }
 
 impl Ctx {
+    fn busy(&self) -> bool {
+        self.weak.upgrade().is_none_or(|w| w.global::<AppState>().get_busy())
+    }
+
+    fn begin_maintenance(&self) -> bool {
+        let Some(w) = self.weak.upgrade() else { return false };
+        let s = w.global::<AppState>();
+        if s.get_busy() {
+            return false;
+        }
+        s.set_maintaining(true);
+        true
+    }
+
     /// Run `f` on the UI thread with the window (no-op if it is gone).
     fn ui(&self, f: impl FnOnce(&AppWindow) + Send + 'static) {
         let _ = self.weak.upgrade_in_event_loop(move |w| f(&w));
     }
 }
 
+/// Restore the retained installation before populating the settings, apps and runners pages.
+fn restore_kept_office(paths: &Paths, cfg: &mut Config) {
+    if cfg.install.office_installed || detect::office16_dir(&paths.prefix()).is_none() {
+        return;
+    }
+    let product = crate::prefix::steps::State::load(&paths.prefix_state()).product_id;
+    if product.is_none() && !paths.launch_wrapper().exists() {
+        return;
+    }
+    cfg.install.office_installed = true;
+    cfg.install.product_id = product.or_else(|| crate::office::postinstall::registered_product(&paths.prefix()));
+    match desktop::launcher::load_runtime(paths) {
+        Ok(runtime) => cfg.runtime = runtime,
+        Err(e) => log::warn!("Could not restore Office launch settings: {e}"),
+    }
+}
+
 /// Wire everything up. Called once on the UI thread before `run()`.
-pub fn setup(window: &AppWindow, paths: Paths, config: Config, notice: Option<String>) {
+pub fn setup(window: &AppWindow, paths: Paths, mut config: Config, notice: Option<String>) {
+    restore_kept_office(&paths, &mut config);
     let ctx = Ctx {
         paths: paths.clone(),
         config: SharedConfig::new(config, paths.config_file()),
@@ -81,7 +113,9 @@ pub fn setup(window: &AppWindow, paths: Paths, config: Config, notice: Option<St
     apply_theme(window, cfg.theme);
     state.set_default_handlers(cfg.default_handlers);
     state.set_office_scales(model(crate::prefix::display::labels().into_iter().map(ss).collect()));
-    state.set_office_scale_index(crate::prefix::display::index_of(cfg.office_dpi.unwrap_or(crate::prefix::display::DEFAULT_DPI)) as i32);
+    state.set_office_scale_index(
+        crate::prefix::display::index_of(cfg.office_dpi.unwrap_or(crate::prefix::display::DEFAULT_DPI)) as i32
+    );
     state.set_office_installed(cfg.install.office_installed);
     state.set_save_path(ss(paths.home.join("Configuration.xml").to_string_lossy()));
     let exe = std::env::current_exe().unwrap_or_default();
@@ -89,27 +123,13 @@ pub fn setup(window: &AppWindow, paths: Paths, config: Config, notice: Option<St
     if std::env::var_os("LOIS_GALLERY").is_some() {
         state.set_page(Page::Gallery);
     }
-    state.set_stages(model(
-        Stage::ALL.iter().map(|s| StageRow { title: ss(s.title()), status: 0, detail: ss("") }).collect(),
-    ));
+    state.set_stages(model(Stage::ALL.iter().map(|s| StageRow { title: ss(s.title()), status: 0, detail: ss("") }).collect()));
     push_form(window, &ctx);
     refresh_apps(window, &ctx);
     refresh_runners(window, &ctx);
     start_deps_check(&ctx);
 
-    // Closing the window during an install asks to cancel first, so no Wine process of the
-    // prefix is left running without the app.
-    let weak = window.as_weak();
-    window.window().on_close_requested(move || {
-        match weak.upgrade() {
-            Some(w) if w.global::<AppState>().get_installing() => {
-                w.global::<AppState>().set_dialog(ss("cancel-install"));
-                slint::CloseRequestResponse::KeepWindowShown
-            }
-            _ => slint::CloseRequestResponse::HideWindow,
-        }
-    });
-
+    wire_close(window);
     super::chrome::wire(window);
     wire_misc(window, &ctx);
     wire_form(window, &ctx);
@@ -118,6 +138,23 @@ pub fn setup(window: &AppWindow, paths: Paths, config: Config, notice: Option<St
     wire_apps(window, &ctx);
     wire_runners(window, &ctx);
     wire_settings(window, &ctx);
+}
+
+fn wire_close(window: &AppWindow) {
+    // Closing the window during an install asks to cancel first, so no Wine process of the
+    // prefix is left running without the app.
+    let weak = window.as_weak();
+    window.window().on_close_requested(move || match weak.upgrade() {
+        Some(w) if w.global::<AppState>().get_installing() => {
+            w.global::<AppState>().set_dialog(ss("cancel-install"));
+            slint::CloseRequestResponse::KeepWindowShown
+        }
+        Some(w) if w.global::<AppState>().get_busy() => {
+            w.global::<AppState>().set_close_message(ss("Wait for the current operation to finish before closing this window."));
+            slint::CloseRequestResponse::KeepWindowShown
+        }
+        _ => slint::CloseRequestResponse::HideWindow,
+    });
 }
 
 // ---------------------------------------------------------------- theme & misc
@@ -153,6 +190,9 @@ fn wire_misc(w: &AppWindow, ctx: &Ctx) {
     });
     let c = ctx.clone();
     state.on_self_install(move || {
+        if c.busy() {
+            return;
+        }
         let exe = std::env::current_exe().unwrap_or_default();
         let result = selfinstall::install(&c.paths, &exe);
         c.ui(move |w| {
@@ -160,7 +200,9 @@ fn wire_misc(w: &AppWindow, ctx: &Ctx) {
             match result {
                 Ok(()) => {
                     s.set_offer_self_install(false);
-                    s.set_settings_message(ss("Linux Office Installer Suite is installed for this user and is in your application menu."));
+                    s.set_settings_message(ss(
+                        "Linux Office Installer Suite is installed for this user and is in your application menu.",
+                    ));
                     s.set_page(Page::Settings);
                 }
                 Err(e) => s.set_self_install_message(ss(format!("Could not install: {e}"))),
@@ -177,17 +219,12 @@ fn push_form(w: &AppWindow, ctx: &Ctx) {
     s.set_plans(model(Plan::ALL.iter().map(|p| ss(p.label())).collect()));
     s.set_plan_index(Plan::ALL.iter().position(|p| *p == d.plan).unwrap_or(0) as i32);
     s.set_plan_warning(ss(PLAN_WARNING));
+    push_runtime(w, &ctx.config.get());
     s.set_channels(model(Channel::ALL.iter().map(|c| ss(c.odt_name())).collect()));
     let ch = d.plan.effective_channel(d.channel);
     s.set_channel_index(Channel::ALL.iter().position(|c| *c == ch).unwrap_or(0) as i32);
     s.set_channel_editable(d.plan.channel_editable());
-    s.set_edition_index(if d.edition == Edition::X86 { 1 } else { 0 });
-    s.set_apps(model(
-        OfficeApp::ALL
-            .iter()
-            .map(|a| AppChoice { label: ss(a.label()), checked: d.includes(*a) })
-            .collect(),
-    ));
+    s.set_apps(model(OfficeApp::ALL.iter().map(|a| AppChoice { label: ss(a.label()), checked: d.includes(*a) }).collect()));
     s.set_match_os(d.match_os);
     s.set_languages(ss(d.languages.join(", ")));
     s.set_updates_enabled(d.updates_enabled);
@@ -200,7 +237,7 @@ fn push_form(w: &AppWindow, ctx: &Ctx) {
 fn push_derived(w: &AppWindow, ctx: &Ctx, d: &DeploymentConfig) {
     let s = w.global::<AppState>();
     s.set_xml_preview(ss(d.render()));
-    let err = config_xml::check_architecture(d, config_xml::installed_edition_in(&ctx.paths.prefix())).err();
+    let err = config_xml::check_architecture(&ctx.paths.prefix()).err();
     s.set_arch_error(ss(err.unwrap_or_default()));
 }
 
@@ -224,8 +261,6 @@ fn wire_form(w: &AppWindow, ctx: &Ctx) {
     let u = update.clone();
     state.on_set_channel(move |i| u(true, Box::new(move |d| d.channel = Channel::ALL[i.clamp(0, 2) as usize])));
     let u = update.clone();
-    state.on_set_edition(move |i| u(true, Box::new(move |d| d.edition = if i == 1 { Edition::X86 } else { Edition::X64 })));
-    let u = update.clone();
     state.on_set_app(move |i, on| u(true, Box::new(move |d| d.set_app(OfficeApp::ALL[i as usize], on))));
     let u = update.clone();
     let weak = w.as_weak();
@@ -234,13 +269,16 @@ fn wire_form(w: &AppWindow, ctx: &Ctx) {
         let s = w.global::<AppState>();
         let (match_os, langs, upd, full, logging) =
             (s.get_match_os(), s.get_languages(), s.get_updates_enabled(), s.get_display_full(), s.get_logging());
-        u(false, Box::new(move |d| {
-            d.match_os = match_os;
-            d.languages = langs.split(',').map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
-            d.updates_enabled = upd;
-            d.display_level = if full { DisplayLevel::Full } else { DisplayLevel::None };
-            d.logging = logging;
-        }));
+        u(
+            false,
+            Box::new(move |d| {
+                d.match_os = match_os;
+                d.languages = langs.split(',').map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+                d.updates_enabled = upd;
+                d.display_level = if full { DisplayLevel::Full } else { DisplayLevel::None };
+                d.logging = logging;
+            }),
+        );
     });
     let c = ctx.clone();
     state.on_save_xml(move || {
@@ -309,6 +347,9 @@ fn wire_deps(w: &AppWindow, ctx: &Ctx) {
     state.on_check_deps(move || start_deps_check(&c));
     let c = ctx.clone();
     state.on_install_packages(move || {
+        if !c.begin_maintenance() {
+            return;
+        }
         let c = c.clone();
         c.ui(|w| {
             let s = w.global::<AppState>();
@@ -323,6 +364,7 @@ fn wire_deps(w: &AppWindow, ctx: &Ctx) {
             });
             let after = deps::check();
             c.ui(move |w| {
+                w.global::<AppState>().set_maintaining(false);
                 push_deps(w, &after);
                 if let Err(e) = result {
                     w.global::<AppState>().set_deps_error(ss(e));
@@ -378,7 +420,7 @@ fn flush(w: &AppWindow, pending: &Mutex<Pending>) {
 fn start_install(ctx: &Ctx, install_deps: bool, repair: bool) {
     let Some(w) = ctx.weak.upgrade() else { return };
     let s = w.global::<AppState>();
-    if s.get_installing() {
+    if s.get_busy() {
         return;
     }
     s.set_installing(true);
@@ -398,10 +440,8 @@ fn start_install(ctx: &Ctx, install_deps: bool, repair: bool) {
     };
     let c = ctx.clone();
     std::thread::spawn(move || {
-        let pending = Arc::new(Mutex::new(Pending {
-            statuses: vec![(0, String::new()); Stage::ALL.len()],
-            ..Default::default()
-        }));
+        let pending =
+            Arc::new(Mutex::new(Pending { statuses: vec![(0, String::new()); Stage::ALL.len()], ..Default::default() }));
         let mut current = 0usize;
         let mut emit = |e: Event| {
             let mut p = pending.lock().unwrap();
@@ -424,11 +464,7 @@ fn start_install(ctx: &Ctx, install_deps: bool, repair: bool) {
                         p.log.pop_front();
                     }
                     // Click-to-Run logs are tab-separated; show tabs as spaces, drop other controls.
-                    let clean: String = l
-                        .chars()
-                        .map(|c| if c == '\t' { ' ' } else { c })
-                        .filter(|c| !c.is_control())
-                        .collect();
+                    let clean: String = l.chars().map(|c| if c == '\t' { ' ' } else { c }).filter(|c| !c.is_control()).collect();
                     p.log.push_back(clean);
                     p.log_dirty = true;
                 }
@@ -454,7 +490,8 @@ fn finish_install(w: &AppWindow, ctx: &Ctx, outcome: Outcome) {
     let s = w.global::<AppState>();
     s.set_installing(false);
     match outcome {
-        Outcome::Success { log, generic_icons, .. } => {
+        Outcome::Success { log, generic_icons, warnings, .. } => {
+            s.set_result_message(ss(warnings.join("\n")));
             s.set_result_kind(1);
             s.set_result_log(ss(log.to_string_lossy()));
             if !generic_icons.is_empty() {
@@ -480,14 +517,12 @@ fn finish_install(w: &AppWindow, ctx: &Ctx, outcome: Outcome) {
         }
         Outcome::Cancelled { stage, log } => {
             s.set_result_kind(3);
-            s.set_result_message(ss(format!(
-                "Stopped during \"{}\". All Wine processes of the prefix were stopped; finished steps are kept.",
-                stage.title()
-            )));
+            s.set_result_message(ss(format!("Stopped during \"{}\". Completed steps are kept.", stage.title())));
             s.set_result_log(ss(log.to_string_lossy()));
         }
     }
     s.set_office_installed(ctx.config.get().install.office_installed);
+    push_runtime(w, &ctx.config.get());
     refresh_apps(w, ctx);
     refresh_runners(w, ctx);
     push_derived(w, ctx, &ctx.config.get().deployment);
@@ -501,14 +536,7 @@ fn wire_install(w: &AppWindow, ctx: &Ctx) {
     let c = ctx.clone();
     state.on_confirm_install_with_packages(move || start_install(&c, true, false));
     let c = ctx.clone();
-    state.on_repair_office(move || {
-        // Office has to be closed while its prefix changes.
-        let runner = c.paths.active_runner_link();
-        if runner.exists() {
-            crate::prefix::wine::Wine::new(runner, c.paths.prefix()).kill_all();
-        }
-        start_install(&c, false, true);
-    });
+    state.on_repair_office(move || start_install(&c, false, true));
     let c = ctx.clone();
     state.on_cancel_install(move || {
         if let Some(cancel) = c.cancel.lock().unwrap().as_ref() {
@@ -527,13 +555,13 @@ fn app_icon(paths: &Paths, app: App) -> Image {
 /// Whether an existing installation lacks parts added in later versions: prefix steps
 /// (such as the web components for sign-in), the sign-in helper or the current launcher.
 fn needs_repair(paths: &Paths, office_installed: bool) -> bool {
-    let launcher_current = std::fs::read_to_string(paths.launch_wrapper())
-        .is_ok_and(|s| s.contains(crate::identity::server::SOCKET_ENV) && s.contains("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"));
+    let launcher_current = desktop::launcher::exists(paths);
     office_installed
         && (!crate::prefix::setup_complete(paths) || !crate::identity::helper_path(paths).exists() || !launcher_current)
 }
 
 fn refresh_apps(w: &AppWindow, ctx: &Ctx) {
+    w.global::<AppState>().set_graphics_fallback(crate::prefix::steps::State::load(&ctx.paths.prefix_state()).is_done("wined3d"));
     w.global::<AppState>().set_office_needs_repair(needs_repair(&ctx.paths, ctx.config.get().install.office_installed));
     let apps = detect::detect(&ctx.paths.prefix());
     w.global::<AppState>().set_office_apps(model(
@@ -553,6 +581,9 @@ fn wire_apps(w: &AppWindow, ctx: &Ctx) {
     });
     let c = ctx.clone();
     state.on_launch_app(move |id| {
+        if c.busy() {
+            return;
+        }
         let Some(app) = App::from_id(&id) else { return };
         let msg = if !desktop::launcher::exists(&c.paths) {
             "The launcher is missing. Use Recreate launcher first.".to_string()
@@ -571,15 +602,30 @@ fn wire_apps(w: &AppWindow, ctx: &Ctx) {
             c.ui(|w| w.global::<AppState>().set_apps_message(ss("No active Wine runner, so no Office apps can be running.")));
             return;
         }
+        if !c.begin_maintenance() {
+            return;
+        }
         c.ui(|w| w.global::<AppState>().set_apps_message(ss("Stopping all Office apps…")));
         let c = c.clone();
         std::thread::spawn(move || {
-            crate::prefix::wine::Wine::new(runner, c.paths.prefix()).kill_all();
-            c.ui(|w| w.global::<AppState>().set_apps_message(ss("All Office apps were stopped.")));
+            let result = crate::core::operation::launch(&c.paths).map(|_guard| {
+                crate::prefix::wine::Wine::new(runner, c.paths.prefix()).kill_all();
+            });
+            c.ui(move |w| {
+                let s = w.global::<AppState>();
+                s.set_maintaining(false);
+                s.set_apps_message(ss(result
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "All Office apps were stopped.".into())));
+            });
         });
     });
     let c = ctx.clone();
     state.on_recreate_launcher(move |id| {
+        if c.busy() {
+            return;
+        }
         let Some(app) = App::from_id(&id) else { return };
         let msg = match desktop::recreate_launcher(&c.paths, app, &Cancel::new()) {
             Ok(()) => format!("The launcher for {} was written again.", app.name()),
@@ -593,6 +639,9 @@ fn wire_apps(w: &AppWindow, ctx: &Ctx) {
     });
     let c = ctx.clone();
     state.on_uninstall_office(move |delete_prefix| {
+        if !c.begin_maintenance() {
+            return;
+        }
         let c = c.clone();
         std::thread::spawn(move || {
             let msg = match crate::office::uninstall_office(&c.paths, &c.config, delete_prefix) {
@@ -603,8 +652,11 @@ fn wire_apps(w: &AppWindow, ctx: &Ctx) {
             let c2 = c.clone();
             c.ui(move |w| {
                 let s = w.global::<AppState>();
+                s.set_maintaining(false);
                 s.set_apps_message(ss(msg));
                 s.set_office_installed(c2.config.get().install.office_installed);
+                push_runtime(w, &c2.config.get());
+                refresh_runners(w, &c2);
                 refresh_apps(w, &c2);
                 push_derived(w, &c2, &c2.config.get().deployment);
             });
@@ -621,14 +673,17 @@ fn refresh_runners(w: &AppWindow, ctx: &Ctx) {
         let a = cfg.active_runner.clone();
         ctx.config.update(|c| c.active_runner = a);
     }
-    w.global::<AppState>().set_runners(model(
+    let state = w.global::<AppState>();
+    state.set_default_runner(ss(github::DEFAULT_RUNNER));
+    state.set_offer_upgrade(cfg.install.office_installed && runner::upgrade_available(act.as_deref()));
+    state.set_supports_eagle(desktop::launcher::eagle_supported(&ctx.paths.active_runner_link()));
+    state.set_runners(model(
         active::installed(&ctx.paths)
             .into_iter()
             .map(|tag| {
                 let supported = crate::runner::supports_office(&tag);
                 let location = home_relative(&ctx.paths, &ctx.paths.runner(&tag));
-                let mut subtitle =
-                    if act.as_deref() == Some(tag.as_str()) { format!("Active · {location}") } else { location };
+                let mut subtitle = if act.as_deref() == Some(tag.as_str()) { format!("Active · {location}") } else { location };
                 if !supported {
                     subtitle.push_str(&format!(" · {}", crate::runner::TOO_OLD));
                 }
@@ -693,53 +748,48 @@ fn wire_runners(w: &AppWindow, ctx: &Ctx) {
     });
     let c = ctx.clone();
     let rel = releases.clone();
-    state.on_install_release(move |tag| {
-        let Some(release) = rel.lock().unwrap().iter().find(|r| r.tag == tag.as_str()).cloned() else { return };
+    state.on_install_release(move |tag, upgrade| {
+        let Some(window) = c.weak.upgrade() else { return };
+        if c.busy() {
+            return;
+        }
+        let release = if upgrade && tag == github::DEFAULT_RUNNER {
+            github::Release::by_convention(github::DEFAULT_RUNNER)
+        } else {
+            let Some(release) = rel.lock().unwrap().iter().find(|r| r.tag == tag.as_str()).cloned() else { return };
+            release
+        };
         if !crate::runner::supports_office(&release.tag) {
             return;
         }
         let c = c.clone();
+        window.global::<AppState>().set_runner_busy(true);
         c.ui(move |w| {
             let s = w.global::<AppState>();
-            s.set_runner_busy(true);
             s.set_runner_error(ss(""));
             s.set_runner_progress(0.0);
             s.set_runner_status(ss(format!("Downloading {tag}…")));
         });
         std::thread::spawn(move || {
-            let log = OpLog::create(&c.paths.logs(), "runner-install").ok();
             let weak = c.weak.clone();
             let mut last = 0.0f32;
-            let result = runner::install::install_runner(
-                &crate::core::download::http_client(),
-                &c.paths,
-                &release,
-                &mut |phase, d, t| {
-                    let f = t.filter(|t| *t > 0).map(|t| d as f32 / t as f32).unwrap_or(0.0);
-                    if (f - last).abs() < 0.01 && f < 1.0 {
-                        return;
-                    }
-                    last = f;
-                    let label = match phase {
-                        runner::install::Phase::Download => "Downloading",
-                        runner::install::Phase::Extract => "Extracting",
-                    };
-                    let tag = release.tag.clone();
-                    let _ = weak.upgrade_in_event_loop(move |w| {
-                        let s = w.global::<AppState>();
-                        s.set_runner_progress(f);
-                        s.set_runner_status(ss(format!("{label} {tag}… {:.0} %", f * 100.0)));
-                    });
-                },
-                log.as_ref(),
-                &Cancel::new(),
-            );
-            if result.is_ok() && active::active(&c.paths).is_none() {
-                let mut cfg = c.config.get();
-                if active::set_active(&c.paths, &mut cfg, &release.tag).is_ok() {
-                    c.config.update(|x| x.active_runner = cfg.active_runner.clone());
+            let result = runner::install_release(&c.paths, &c.config, &release, upgrade, &mut |phase, d, t| {
+                let f = t.filter(|t| *t > 0).map(|t| d as f32 / t as f32).unwrap_or(0.0);
+                if (f - last).abs() < 0.01 && f < 1.0 {
+                    return;
                 }
-            }
+                last = f;
+                let label = match phase {
+                    runner::install::Phase::Download => "Downloading",
+                    runner::install::Phase::Extract => "Extracting",
+                };
+                let tag = release.tag.clone();
+                let _ = weak.upgrade_in_event_loop(move |w| {
+                    let s = w.global::<AppState>();
+                    s.set_runner_progress(f);
+                    s.set_runner_status(ss(format!("{label} {tag}… {:.0} %", f * 100.0)));
+                });
+            });
             let c2 = c.clone();
             c.ui(move |w| {
                 let s = w.global::<AppState>();
@@ -748,16 +798,21 @@ fn wire_runners(w: &AppWindow, ctx: &Ctx) {
                     s.set_runner_error(ss(e.to_string()));
                 }
                 refresh_runners(w, &c2);
+                refresh_apps(w, &c2);
             });
         });
     });
     let c = ctx.clone();
     state.on_set_active_runner(move |tag| {
+        if c.busy() {
+            return;
+        }
         if !crate::runner::supports_office(&tag) {
             let c2 = c.clone();
             c.ui(move |w| {
                 w.global::<AppState>().set_runner_error(ss(format!("{tag}: {}", crate::runner::TOO_OLD)));
                 refresh_runners(w, &c2);
+                refresh_apps(w, &c2);
             });
             return;
         }
@@ -768,14 +823,19 @@ fn wire_runners(w: &AppWindow, ctx: &Ctx) {
         c.ui(move |w| {
             w.global::<AppState>().set_runner_error(ss(r.err().map(|e| e.to_string()).unwrap_or_default()));
             refresh_runners(w, &c2);
+            refresh_apps(w, &c2);
         });
     });
     let c = ctx.clone();
     state.on_remove_runner(move |tag| {
+        let Some(window) = c.weak.upgrade() else { return };
+        if c.busy() {
+            return;
+        }
+        window.global::<AppState>().set_runner_busy(true);
         let c = c.clone();
         c.ui(|w| {
             let s = w.global::<AppState>();
-            s.set_runner_busy(true);
             s.set_runner_progress(0.0);
             s.set_runner_status(ss("Removing…"));
         });
@@ -787,6 +847,7 @@ fn wire_runners(w: &AppWindow, ctx: &Ctx) {
                 s.set_runner_busy(false);
                 s.set_runner_error(ss(r.err().map(|e| e.to_string()).unwrap_or_default()));
                 refresh_runners(w, &c2);
+                refresh_apps(w, &c2);
             });
         });
     });
@@ -794,8 +855,74 @@ fn wire_runners(w: &AppWindow, ctx: &Ctx) {
 
 // ---------------------------------------------------------------- settings
 
+fn push_runtime(w: &AppWindow, cfg: &Config) {
+    let s = w.global::<AppState>();
+    let r = cfg.runtime;
+    s.set_graphics_driver(r.graphics as i32);
+    s.set_fsync(r.fsync);
+    s.set_wine_diagnostics(r.wine_diagnostics);
+    s.set_eagle_tracing(r.eagle_tracing);
+    s.set_software_rendering(r.disable_hardware_acceleration);
+    s.set_required_diagnostics(r.required_diagnostics_only);
+    s.set_sandbox_webview2(r.sandbox_webview2);
+    let product = cfg.install.product_id.as_deref().unwrap_or(cfg.deployment.plan.product_id());
+    s.set_supports_privacy(crate::office::postinstall::supports_privacy(product));
+}
+
+fn save_runtime(ctx: &Ctx, runtime: Runtime) -> std::io::Result<()> {
+    let _guard = crate::core::operation::exclusive(&ctx.paths)?;
+    let cfg = ctx.config.get();
+    if cfg.install.office_installed {
+        desktop::launcher::upgrade(&ctx.paths, cfg.runtime)?;
+        let product = cfg.install.product_id.as_deref().unwrap_or_default();
+        let changes = crate::office::postinstall::runtime_entries(runtime, cfg.runtime, product);
+        if !changes.is_empty() {
+            let wine = crate::prefix::wine::Wine::new(ctx.paths.active_runner_link(), ctx.paths.prefix()).with_runtime(runtime);
+            wine.reg_import(&changes, None, &Cancel::new()).map_err(std::io::Error::other)?;
+        }
+        desktop::launcher::save_runtime(&ctx.paths, runtime)?;
+    }
+    ctx.config.update(|cfg| cfg.runtime = runtime);
+    Ok(())
+}
+
 fn wire_settings(w: &AppWindow, ctx: &Ctx) {
     let state = w.global::<AppState>();
+    let c = ctx.clone();
+    state.on_runtime_changed(move || {
+        let Some(window) = c.weak.upgrade() else { return };
+        if !c.begin_maintenance() {
+            return;
+        }
+        let s = window.global::<AppState>();
+        let runtime = Runtime {
+            graphics: match s.get_graphics_driver() {
+                1 => GraphicsDriver::X11,
+                2 => GraphicsDriver::Auto,
+                _ => GraphicsDriver::NativeWayland,
+            },
+            fsync: s.get_fsync(),
+            wine_diagnostics: s.get_wine_diagnostics(),
+            eagle_tracing: s.get_eagle_tracing(),
+            disable_hardware_acceleration: s.get_software_rendering(),
+            required_diagnostics_only: s.get_required_diagnostics(),
+            sandbox_webview2: s.get_sandbox_webview2(),
+        };
+        let c = c.clone();
+        std::thread::spawn(move || {
+            let message = match save_runtime(&c, runtime) {
+                Ok(()) => "Settings saved for the next Office start.".to_string(),
+                Err(e) => format!("Could not apply settings. {e}"),
+            };
+            let cfg = c.config.get();
+            c.ui(move |w| {
+                push_runtime(w, &cfg);
+                let state = w.global::<AppState>();
+                state.set_maintaining(false);
+                state.set_settings_message(ss(message));
+            });
+        });
+    });
     let c = ctx.clone();
     state.on_set_theme(move |i| {
         let t = match i {
@@ -810,14 +937,21 @@ fn wire_settings(w: &AppWindow, ctx: &Ctx) {
     });
     let c = ctx.clone();
     state.on_set_default_handlers(move |on| {
+        if c.busy() {
+            return;
+        }
+        let Ok(_guard) = crate::core::operation::exclusive(&c.paths) else {
+            let current = c.config.get().default_handlers;
+            c.ui(move |w| {
+                w.global::<AppState>().set_default_handlers(current);
+                w.global::<AppState>().set_settings_message(ss("Close Office before changing file associations."));
+            });
+            return;
+        };
         c.config.update(|cfg| cfg.default_handlers = on);
         let apps = detect::detect(&c.paths.prefix());
-        let result: std::io::Result<String> = if apps.is_empty() || !desktop::launcher::exists(&c.paths) {
-            Ok(if on {
-                "Office apps will be set as defaults when Office is installed.".into()
-            } else {
-                String::new()
-            })
+        let result: std::io::Result<String> = if on && (apps.is_empty() || !c.paths.launch_wrapper().exists()) {
+            Ok("Office apps will be set as defaults when Office is installed.".into())
         } else if on {
             let mut ledger = crate::core::ledger::Ledger::load(&c.paths.ledger_file());
             apps.iter()
@@ -832,7 +966,7 @@ fn wire_settings(w: &AppWindow, ctx: &Ctx) {
                 .map(|_| "Office apps are now the default for their file types.".into())
         } else {
             let mut ledger = crate::core::ledger::Ledger::load(&c.paths.ledger_file());
-            desktop::mime::restore_defaults(&c.paths.mimeapps(), &mut ledger)
+            desktop::mime::restore_defaults(&c.paths.mimeapps(), &mut ledger, false)
                 .map(|_| "Your previous default apps were restored.".into())
         };
         let msg = result.unwrap_or_else(|e| format!("Could not change default apps: {e}"));
@@ -845,10 +979,27 @@ fn wire_settings(w: &AppWindow, ctx: &Ctx) {
     let c = ctx.clone();
     state.on_set_office_scale(move |i| {
         let Some(&(pct, dpi)) = crate::prefix::display::SCALES.get(i.max(0) as usize) else { return };
-        c.config.update(|cfg| cfg.office_dpi = Some(dpi));
+        if !c.begin_maintenance() {
+            return;
+        }
         let c = c.clone();
         std::thread::spawn(move || {
-            let wine = crate::prefix::wine::Wine::new(c.paths.active_runner_link(), c.paths.prefix());
+            let _guard = match crate::core::operation::exclusive(&c.paths) {
+                Ok(guard) => guard,
+                Err(e) => {
+                    let old = c.config.get().office_dpi.unwrap_or(crate::prefix::display::DEFAULT_DPI);
+                    c.ui(move |w| {
+                        let s = w.global::<AppState>();
+                        s.set_maintaining(false);
+                        s.set_office_scale_index(crate::prefix::display::index_of(old) as i32);
+                        s.set_settings_message(ss(e.to_string()));
+                    });
+                    return;
+                }
+            };
+            c.config.update(|cfg| cfg.office_dpi = Some(dpi));
+            let wine = crate::prefix::wine::Wine::new(c.paths.active_runner_link(), c.paths.prefix())
+                .with_runtime(c.config.get().runtime);
             let msg = if !c.paths.active_runner_link().exists() || !wine.is_initialised() {
                 format!("Office will use {pct}% scaling once it is installed.")
             } else {
@@ -857,11 +1008,17 @@ fn wire_settings(w: &AppWindow, ctx: &Ctx) {
                     Err(e) => format!("Could not set the display scaling: {e}"),
                 }
             };
-            c.ui(move |w| w.global::<AppState>().set_settings_message(ss(msg)));
+            c.ui(move |w| {
+                w.global::<AppState>().set_maintaining(false);
+                w.global::<AppState>().set_settings_message(ss(msg));
+            });
         });
     });
     let c = ctx.clone();
     state.on_reset_prefix(move || {
+        if !c.begin_maintenance() {
+            return;
+        }
         let c = c.clone();
         std::thread::spawn(move || {
             let runner = c.paths.active_runner_link();
@@ -875,51 +1032,126 @@ fn wire_settings(w: &AppWindow, ctx: &Ctx) {
             let c2 = c.clone();
             c.ui(move |w| {
                 let s = w.global::<AppState>();
+                s.set_maintaining(false);
                 s.set_settings_message(ss(match r {
                     Ok(()) => "The prefix and the Office launchers were removed. Runners and downloads were kept.".into(),
                     Err(e) => format!("Reset failed: {e}"),
                 }));
-                s.set_office_installed(false);
+                s.set_office_installed(c2.config.get().install.office_installed);
+                push_runtime(w, &c2.config.get());
+                refresh_runners(w, &c2);
                 refresh_apps(w, &c2);
                 push_derived(w, &c2, &c2.config.get().deployment);
             });
         });
     });
     let c = ctx.clone();
-    state.on_remove_app(move |remove_office| {
-        match selfinstall::uninstall(&c.paths, remove_office) {
+    state.on_remove_app(move |office| remove_installer(&c, office, false));
+    let c = ctx.clone();
+    state.on_remove_everything(move || remove_installer(&c, true, true));
+}
+
+fn remove_installer(ctx: &Ctx, office: bool, everything: bool) {
+    let Some(w) = ctx.weak.upgrade() else { return };
+    let s = w.global::<AppState>();
+    if s.get_busy() {
+        return;
+    }
+    s.set_removing(true);
+    s.set_settings_message(ss("Removing selected files…"));
+    let c = ctx.clone();
+    std::thread::spawn(move || {
+        let result = if everything { selfinstall::remove_everything(&c.paths) } else { selfinstall::uninstall(&c.paths, office) };
+        c.ui(move |w| match result {
             Ok(()) => {
-                // Our config directory is gone; do not write it again on the way out.
                 let _ = slint::quit_event_loop();
             }
             Err(e) => {
-                let msg = format!("Removal failed: {e}");
-                c.ui(move |w| w.global::<AppState>().set_settings_message(ss(msg)));
+                let s = w.global::<AppState>();
+                s.set_removing(false);
+                s.set_settings_message(ss(format!("Removal stopped. {e}")));
+            }
+        });
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reinstall_restores_office_and_updates_the_existing_launcher_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::for_home(tmp.path());
+        paths.ensure_layout().unwrap();
+        let exe = tmp.path().join("installer");
+        std::fs::write(&exe, b"installer").unwrap();
+        selfinstall::install(&paths, &exe).unwrap();
+        let office16 = paths.prefix().join(detect::OFFICE16);
+        std::fs::create_dir_all(&office16).unwrap();
+        std::fs::write(office16.join(App::Word.exe()), b"MZ").unwrap();
+        std::fs::write(paths.prefix_state(), "done = [\"dxvk\"]").unwrap();
+        std::fs::write(crate::identity::helper_path(&paths), b"helper").unwrap();
+        desktop::launcher::install(&paths).unwrap();
+        let runtime = Runtime { graphics: GraphicsDriver::X11, ..Default::default() };
+        desktop::launcher::save_runtime(&paths, runtime).unwrap();
+        let mut cfg = Config::default();
+        cfg.install.office_installed = true;
+        cfg.install.product_id = Some("O365ProPlusRetail".into());
+        cfg.install.self_install_dismissed = true;
+        cfg.runtime = runtime;
+        cfg.save(&paths.config_file()).unwrap();
+
+        selfinstall::uninstall(&paths, false).unwrap();
+        assert!(!paths.config_file().exists());
+        selfinstall::install(&paths, &exe).unwrap();
+        let mut cfg = Config::load(&paths.config_file()).config;
+        restore_kept_office(&paths, &mut cfg);
+        assert!(cfg.install.office_installed && !cfg.install.self_install_dismissed);
+        assert_eq!(cfg.install.product_id.as_deref(), Some("O365ProPlusRetail"));
+        assert!(crate::prefix::steps::State::load(&paths.prefix_state()).is_done("dxvk"));
+        assert!(needs_repair(&paths, cfg.install.office_installed));
+        assert_eq!(cfg.runtime, runtime);
+        let ctx =
+            Ctx { config: SharedConfig::new(cfg, paths.config_file()), paths, weak: Weak::default(), cancel: Arc::default() };
+        let updated = Runtime { fsync: true, ..runtime };
+        save_runtime(&ctx, updated).unwrap();
+        assert_eq!(desktop::launcher::load_runtime(&ctx.paths).unwrap(), updated);
+        assert_eq!(Config::load(&ctx.paths.config_file()).config.runtime, updated);
+    }
+
+    #[test]
+    fn close_explains_busy_work_and_still_offers_install_cancellation() {
+        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+        use slint::platform::{self, Platform, PlatformError, WindowAdapter, WindowEvent};
+
+        struct Headless;
+        impl Platform for Headless {
+            fn create_window_adapter(&self) -> Result<std::rc::Rc<dyn WindowAdapter>, PlatformError> {
+                Ok(MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer))
             }
         }
-    });
-    let c = ctx.clone();
-    state.on_remove_everything(move || {
-        c.ui(|w| {
-            let s = w.global::<AppState>();
-            s.set_removing(true);
-            s.set_settings_message(ss("Removing everything. Closing Office apps and deleting ~/.msoffice can take a minute."));
-        });
-        let c = c.clone();
-        // Deleting a multi-GB prefix must not block the window.
-        std::thread::spawn(move || match selfinstall::remove_everything(&c.paths) {
-            // Our config directory is gone; do not write it again on the way out.
-            Ok(()) => c.ui(|_| {
-                let _ = slint::quit_event_loop();
-            }),
-            Err(e) => {
-                let msg = format!("Removal stopped: {e}. Run Remove everything again to finish.");
-                c.ui(move |w| {
-                    let s = w.global::<AppState>();
-                    s.set_removing(false);
-                    s.set_settings_message(ss(msg));
-                });
-            }
-        });
-    });
+        platform::set_platform(Box::new(Headless)).unwrap();
+        let w = AppWindow::new().unwrap();
+        wire_close(&w);
+        w.show().unwrap();
+        let close = || w.window().dispatch_event_with_result(WindowEvent::CloseRequested).unwrap();
+        let s = w.global::<AppState>();
+        s.set_runner_busy(true);
+        platform::update_timers_and_animations();
+        close();
+        assert!(w.window().is_visible());
+        assert!(s.get_close_message().contains("before closing"));
+        s.set_runner_busy(false);
+        platform::update_timers_and_animations();
+        assert!(s.get_close_message().is_empty());
+
+        s.set_installing(true);
+        close();
+        assert!(w.window().is_visible());
+        assert_eq!(s.get_dialog(), "cancel-install");
+        s.set_installing(false);
+        close();
+        assert!(!w.window().is_visible());
+    }
 }

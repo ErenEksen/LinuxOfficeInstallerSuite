@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use reqwest::blocking::Client;
 
-use super::config_xml::{DeploymentConfig, Edition};
+use super::config_xml::DeploymentConfig;
 use super::plans::Channel;
 use crate::core::download::{self, DownloadError, Meter, RangedOpts, RemoteFile};
 use crate::core::paths::Paths;
@@ -29,14 +29,6 @@ pub fn channel_guid(c: Channel) -> &'static str {
         Channel::Current => "492350f6-3a01-4f97-b9c0-c7c6ddf67d60",
         Channel::MonthlyEnterprise => "55336b82-a18d-4dd6-b5f6-9e5095c314a6",
         Channel::SemiAnnual => "7ffbc6bf-bc32-4f92-8982-f9dd17fd3114",
-    }
-}
-
-/// `("64", "x64")` or `("32", "x86")`: the cab and stream name parts of an edition.
-fn arch(e: Edition) -> (&'static str, &'static str) {
-    match e {
-        Edition::X64 => ("64", "x64"),
-        Edition::X86 => ("32", "x86"),
     }
 }
 
@@ -155,21 +147,20 @@ pub struct SourceFile {
     pub required: bool,
 }
 
-/// Everything `setup.exe /download` would fetch for this edition, build and cultures.
-pub fn file_list(edition: Edition, version: &str, cultures: &[String]) -> Vec<SourceFile> {
-    let (a, p) = arch(edition);
+/// Everything `setup.exe /download` would fetch for this build and cultures.
+pub fn file_list(version: &str, cultures: &[String]) -> Vec<SourceFile> {
     let req = |rel: String| SourceFile { rel, required: true };
     let mut files = vec![
-        req(format!("v{a}_{version}.cab")),
-        req(format!("{version}/i{a}0.cab")),
-        req(format!("{version}/s{a}0.cab")),
-        req(format!("{version}/stream.{p}.x-none.dat")),
+        req(format!("v64_{version}.cab")),
+        req(format!("{version}/i640.cab")),
+        req(format!("{version}/s640.cab")),
+        req(format!("{version}/stream.x64.x-none.dat")),
     ];
     for c in cultures {
         let Some(l) = lcid(c) else { continue };
-        files.push(SourceFile { rel: format!("{version}/i{a}{l}.cab"), required: false });
-        files.push(req(format!("{version}/s{a}{l}.cab")));
-        files.push(req(format!("{version}/stream.{p}.{c}.dat")));
+        files.push(SourceFile { rel: format!("{version}/i64{l}.cab"), required: false });
+        files.push(req(format!("{version}/s64{l}.cab")));
+        files.push(req(format!("{version}/stream.x64.{c}.dat")));
     }
     files
 }
@@ -239,10 +230,9 @@ pub fn prepare(
     let dir = cache_dir(paths, channel);
     let data = dir.join("Office/Data");
     std::fs::create_dir_all(&data)?;
-    let (a, _) = arch(cfg.edition);
 
     report(Report::Detail("Checking the current Office build".into()));
-    let version = resolve_version(client, &base, a, &dir, log, cancel)?;
+    let version = resolve_version(client, &base, &dir, log, cancel)?;
     let os = os_culture(|k| std::env::var(k).ok());
     let cultures = cultures(cfg, os.as_deref());
     log.line(&format!("Office build {version} on {}, languages {cultures:?} (OS: {os:?})", channel.odt_name()));
@@ -250,7 +240,7 @@ pub fn prepare(
 
     // Sizes first, so progress covers the whole payload.
     let mut plan: Vec<(String, RemoteFile)> = Vec::new();
-    for f in file_list(cfg.edition, &version, &cultures) {
+    for f in file_list(&version, &cultures) {
         if cancel.is_cancelled() {
             return Err(SourceError::Cancelled);
         }
@@ -265,18 +255,7 @@ pub fn prepare(
         }
     }
     let total: u64 = plan.iter().map(|(_, r)| r.size).sum();
-    let cached: u64 = plan
-        .iter()
-        .filter(|(rel, r)| data.join(rel).metadata().is_ok_and(|m| m.len() == r.size))
-        .map(|(_, r)| r.size)
-        .sum();
-    log.line(&format!(
-        "Office files: {} in {} files, {} already cached in {}",
-        download::format_bytes(total),
-        plan.len(),
-        download::format_bytes(cached),
-        dir.display()
-    ));
+    log.line(&format!("Checking {} of Office files in {}", download::format_bytes(total), dir.display()));
 
     let mut meter = Meter::new();
     let mut finished = 0u64;
@@ -301,52 +280,37 @@ pub fn prepare(
                 report(Report::Line(line));
             }
         };
-        if remote.size >= RANGED_MIN {
-            download::download_ranged(client, &url, &dest, remote, RangedOpts::default(), &mut on_progress, cancel)?;
-        } else {
-            download::download(client, &url, &dest, &[], &mut on_progress, cancel)?;
-            let got = dest.metadata()?.len();
-            if got != remote.size {
-                let _ = std::fs::remove_file(&dest);
-                return Err(SourceError::Download(DownloadError::Io(std::io::Error::other(format!(
-                    "{url}: got {got} bytes, expected {}",
-                    remote.size
-                )))));
-            }
+        let mut opts = RangedOpts::default();
+        if remote.size < RANGED_MIN {
+            opts.chunk = remote.size;
         }
+        download::download_ranged(client, &url, &dest, remote, opts, &mut on_progress, cancel)?;
         finished += remote.size;
     }
     // `setup.exe /download` leaves the build's cab also as `v64.cab`.
-    std::fs::copy(data.join(format!("v{a}_{version}.cab")), data.join(format!("v{a}.cab")))?;
+    std::fs::copy(data.join(format!("v64_{version}.cab")), data.join("v64.cab"))?;
     Ok(LocalSource { dir, version })
 }
 
-fn resolve_version(
-    client: &Client,
-    base: &str,
-    a: &str,
-    dir: &Path,
-    log: &OpLog,
-    cancel: &Cancel,
-) -> Result<String, SourceError> {
+fn resolve_version(client: &Client, base: &str, dir: &Path, log: &OpLog, cancel: &Cancel) -> Result<String, SourceError> {
     let work = dir.join(".version-check");
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work)?;
-    let cab = work.join(format!("v{a}.cab"));
-    download::download(client, &format!("{base}/v{a}.cab"), &cab, &[], &mut |_, _| {}, cancel).map_err(|e| match e {
+    let cab = work.join("v64.cab");
+    download::download(client, &format!("{base}/v64.cab"), &cab, &[], &mut |_, _| {}, cancel).map_err(|e| match e {
         DownloadError::Status { url, status } => SourceError::Layout(format!("{url}: server answered {status}")),
         other => other.into(),
     })?;
     let cmd = Cmd::new("cabextract").arg("-q").arg("-d").arg(&work).arg("-F").arg("VersionDescriptor.xml").arg(&cab);
     match run(&cmd, Some(log), &mut |_, _| {}, cancel) {
         Ok(out) if out.status.success() => {}
-        Ok(out) => return Err(SourceError::Layout(format!("could not read v{a}.cab:\n{}", out.tail(5)))),
+        Ok(out) => return Err(SourceError::Layout(format!("could not read v64.cab:\n{}", out.tail(5)))),
         Err(ProcError::Cancelled) => return Err(SourceError::Cancelled),
-        Err(e) => return Err(SourceError::Layout(format!("could not read v{a}.cab: {e}"))),
+        Err(e) => return Err(SourceError::Layout(format!("could not read v64.cab: {e}"))),
     }
     let xml = std::fs::read(work.join("VersionDescriptor.xml"))?;
     let xml = String::from_utf8_lossy(&xml);
-    let version = parse_version(&xml).ok_or_else(|| SourceError::Layout(format!("no build listed in v{a}.cab")))?;
+    let version = parse_version(&xml).ok_or_else(|| SourceError::Layout("no build listed in v64.cab".into()))?;
     let _ = std::fs::remove_dir_all(&work);
     Ok(version)
 }
@@ -355,13 +319,17 @@ fn resolve_version(
 fn prune_other_versions(data: &Path, version: &str, log: &OpLog) {
     let Ok(entries) = std::fs::read_dir(data) else { return };
     let keep_cab = |name: &str| {
-        // v64.cab / v32.cab are rewritten after every download; v64_<build>.cab must match.
-        name == "v64.cab" || name == "v32.cab" || name.strip_suffix(".cab").and_then(|n| n.split_once('_')).is_some_and(|(_, v)| v == version)
+        // v64.cab is rewritten after every download; v64_<build>.cab must match.
+        name == "v64.cab" || name.strip_suffix(".cab").and_then(|n| n.split_once('_')).is_some_and(|(_, v)| v == version)
     };
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         let path = e.path();
-        let stale = if path.is_dir() { name.starts_with("16.") && name != version } else { name.ends_with(".cab") && !keep_cab(&name) };
+        let stale = if path.is_dir() {
+            name.starts_with("16.") && name != version
+        } else {
+            name.trim_end_matches(".sha256").ends_with(".cab") && !keep_cab(name.trim_end_matches(".sha256"))
+        };
         if stale {
             log.line(&format!("removing the cached old Office build file {}", path.display()));
             let _ = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
@@ -414,7 +382,7 @@ mod tests {
     #[test]
     fn file_list_matches_the_odt_download_layout() {
         let v = "16.0.20430.20182";
-        let names: Vec<String> = file_list(Edition::X64, v, &["en-us".into()]).into_iter().map(|f| f.rel).collect();
+        let names: Vec<String> = file_list(v, &["en-us".into()]).into_iter().map(|f| f.rel).collect();
         assert_eq!(
             names,
             [
@@ -427,10 +395,10 @@ mod tests {
                 "16.0.20430.20182/stream.x64.en-us.dat",
             ]
         );
-        let x86 = file_list(Edition::X86, v, &["tr-tr".into()]);
-        assert!(x86.iter().any(|f| f.rel == "16.0.20430.20182/stream.x86.tr-tr.dat"));
-        assert!(x86.iter().any(|f| f.rel == "16.0.20430.20182/s321055.cab"));
-        assert!(!x86.iter().find(|f| f.rel.ends_with("i321055.cab")).unwrap().required);
+        let tr = file_list(v, &["tr-tr".into()]);
+        assert!(tr.iter().any(|f| f.rel == "16.0.20430.20182/stream.x64.tr-tr.dat"));
+        assert!(tr.iter().any(|f| f.rel == "16.0.20430.20182/s641055.cab"));
+        assert!(!tr.iter().find(|f| f.rel.ends_with("i641055.cab")).unwrap().required);
     }
 
     #[test]
@@ -461,7 +429,7 @@ mod tests {
             std::fs::create_dir_all(data.join(d)).unwrap();
             std::fs::write(data.join(d).join("s640.cab"), b"x").unwrap();
         }
-        for f in ["v64_16.0.1.1.cab", "v64_16.0.2.2.cab", "v32_16.0.1.1.cab", "v64.cab"] {
+        for f in ["v64_16.0.1.1.cab", "v64_16.0.2.2.cab", "v64.cab"] {
             std::fs::write(data.join(f), b"x").unwrap();
         }
         let log = OpLog::create(&tmp.path().join("logs"), "t").unwrap();
@@ -489,11 +457,18 @@ mod tests {
             });
         }
         let mut last = String::new();
-        let res = prepare(&download::http_client(), &paths, &DeploymentConfig::default(), &log, &mut |r| match r {
-            Report::Detail(d) => last = d,
-            Report::Line(l) => eprintln!("{l}"),
-            Report::Progress(_) => {}
-        }, &cancel);
+        let res = prepare(
+            &download::http_client(),
+            &paths,
+            &DeploymentConfig::default(),
+            &log,
+            &mut |r| match r {
+                Report::Detail(d) => last = d,
+                Report::Line(l) => eprintln!("{l}"),
+                Report::Progress(_) => {}
+            },
+            &cancel,
+        );
         eprintln!("last status: {last}\nresult: {res:?}");
         if std::env::var_os("LOIS_SOURCE_SECONDS").is_none() {
             let s = res.unwrap();
@@ -512,16 +487,30 @@ mod tests {
             let base = format!("{CDN}/{}/Office/Data", channel_guid(ch));
             let tmp = tempfile::tempdir().unwrap();
             let log = OpLog::create(&tmp.path().join("logs"), "t").unwrap();
-            for e in [Edition::X64, Edition::X86] {
-                let v = resolve_version(&client, &base, arch(e).0, tmp.path(), &log, &Cancel::new()).unwrap();
-                let mut total = 0;
-                for f in file_list(e, &v, &["en-us".into(), "tr-tr".into()]) {
-                    let r = download::head(&client, &format!("{base}/{}", f.rel)).unwrap();
-                    assert!(r.is_some() || !f.required, "{ch:?} {e:?} missing {}", f.rel);
-                    total += r.map(|r| r.size).unwrap_or(0);
+            let v = resolve_version(&client, &base, tmp.path(), &log, &Cancel::new()).unwrap();
+            let mut total = 0;
+            for f in file_list(&v, &["en-us".into(), "tr-tr".into()]) {
+                let r = download::head(&client, &format!("{base}/{}", f.rel)).unwrap();
+                assert!(r.is_some() || !f.required, "{ch:?} missing {}", f.rel);
+                if f.rel.starts_with("v64_") {
+                    let remote = r.as_ref().unwrap();
+                    assert!(remote.size < 1 << 20);
+                    let dest = tmp.path().join(&f.rel);
+                    download::download_ranged(
+                        &client,
+                        &format!("{base}/{}", f.rel),
+                        &dest,
+                        remote,
+                        RangedOpts { chunk: remote.size.div_ceil(2), attempts: 1, ..Default::default() },
+                        &mut |_, _| {},
+                        &Cancel::new(),
+                    )
+                    .unwrap();
+                    assert!(std::fs::read(dest).unwrap().starts_with(b"MSCF"));
                 }
-                eprintln!("{ch:?} {e:?} {v}: {}", download::format_bytes(total));
+                total += r.map(|r| r.size).unwrap_or(0);
             }
+            eprintln!("{ch:?} {v}: {}", download::format_bytes(total));
         }
     }
 }

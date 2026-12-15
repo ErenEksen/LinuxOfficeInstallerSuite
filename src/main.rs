@@ -31,6 +31,13 @@ fn main() -> ExitCode {
 
     // The sign-in helper (`msoffice-identity`) is this binary too; it never opens the UI.
     let args: Vec<_> = std::env::args_os().collect();
+    if args.first().and_then(|a| std::path::Path::new(a).file_name()).is_some_and(|n| n == desktop::launcher::NAME) {
+        return desktop::launcher::run(&Paths::from_env(), &args[1..]).unwrap_or_else(|e| {
+            eprintln!("Office launch failed: {e}");
+            let _ = std::process::Command::new("notify-send").arg("Office launch failed").arg(e.to_string()).status();
+            ExitCode::FAILURE
+        });
+    }
     if let Some(code) = identity::run_cli(&args) {
         return code;
     }

@@ -30,6 +30,7 @@ pub struct InstallState {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub runtime: Runtime,
     /// Mirrors the `runners/active` symlink.
     pub active_runner: Option<String>,
     pub theme: ThemePref,
@@ -39,6 +40,27 @@ pub struct Config {
     pub office_dpi: Option<u32>,
     pub deployment: DeploymentConfig,
     pub install: InstallState,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GraphicsDriver {
+    #[default]
+    NativeWayland,
+    X11,
+    Auto,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Runtime {
+    pub graphics: GraphicsDriver,
+    pub fsync: bool,
+    pub wine_diagnostics: bool,
+    pub eagle_tracing: bool,
+    pub disable_hardware_acceleration: bool,
+    pub required_diagnostics_only: bool,
+    pub sandbox_webview2: bool,
 }
 
 #[derive(Debug)]
@@ -138,12 +160,15 @@ mod tests {
     fn valid_file_round_trips() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("sub/config.toml");
-        let mut cfg = Config::default();
-        cfg.active_runner = Some("soda-11.0-32-experimental".into());
-        cfg.theme = ThemePref::Dark;
-        cfg.default_handlers = true;
-        cfg.deployment.plan = Plan::Home2024;
-        cfg.install.office_installed = true;
+        let cfg = Config {
+            active_runner: Some(crate::runner::github::DEFAULT_RUNNER.into()),
+            theme: ThemePref::Dark,
+            default_handlers: true,
+            deployment: DeploymentConfig { plan: Plan::Home2024, ..Default::default() },
+            install: InstallState { office_installed: true, ..Default::default() },
+            runtime: Runtime { graphics: GraphicsDriver::X11, fsync: true, sandbox_webview2: true, ..Default::default() },
+            ..Default::default()
+        };
         cfg.save(&path).unwrap();
         let loaded = Config::load(&path);
         assert_eq!(loaded.config, cfg);
@@ -170,9 +195,6 @@ mod tests {
         assert_eq!(loaded.config, Config::default());
         assert!(loaded.notice.is_some());
         assert!(!path.exists());
-        assert_eq!(
-            std::fs::read_to_string(tmp.path().join("config.toml.bak")).unwrap(),
-            "this is = = not toml ["
-        );
+        assert_eq!(std::fs::read_to_string(tmp.path().join("config.toml.bak")).unwrap(), "this is = = not toml [");
     }
 }

@@ -31,18 +31,10 @@ impl Paths {
     pub fn resolve(env: impl Fn(&str) -> Option<PathBuf>) -> Self {
         let home = env("HOME").filter(|p| p.is_absolute()).unwrap_or_else(|| PathBuf::from("/"));
         // Relative XDG values are invalid per the spec and must be ignored.
-        let xdg = |key: &str, fallback: &str| {
-            env(key).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(fallback))
-        };
+        let xdg = |key: &str, fallback: &str| env(key).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(fallback));
         let xdg_config_home = xdg("XDG_CONFIG_HOME", ".config");
         let xdg_data_home = xdg("XDG_DATA_HOME", ".local/share");
-        Self {
-            config_dir: xdg_config_home.join(APP_ID),
-            root: home.join(".msoffice"),
-            home,
-            xdg_config_home,
-            xdg_data_home,
-        }
+        Self { config_dir: xdg_config_home.join(APP_ID), root: home.join(".msoffice"), home, xdg_config_home, xdg_data_home }
     }
 
     #[cfg(test)]
@@ -153,10 +145,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let p = Paths::for_home(tmp.path());
         p.ensure_layout().unwrap();
-        let mut names: Vec<_> = std::fs::read_dir(&p.root)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .collect();
+        let mut names: Vec<_> =
+            std::fs::read_dir(&p.root).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         names.sort();
         assert_eq!(names, ["bin", "cache", "logs", "prefix", "runners"]);
     }

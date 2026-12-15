@@ -137,19 +137,24 @@ impl<K: Kv> Store<K> {
         Ok(out)
     }
 
-    /// Forget an account (the current one when `account_id` is empty).
+    /// Resolve MSAL home IDs with the same tenant checks used when loading tokens.
     pub fn clear(&self, client: &str, account_id: &str) -> Result<bool, StoreError> {
-        let id = if account_id.is_empty() {
-            match self.current(client)? {
-                Some(id) => id,
-                None => return Ok(false),
-            }
-        } else {
-            account_id.to_string()
-        };
-        let cleared = self.kv.delete(&Self::attrs(client, &id))?;
-        self.kv.delete(&Self::attrs(client, CURRENT))?;
+        if client.is_empty() || account_id == CURRENT {
+            return Ok(false);
+        }
+        let Some(rec) = self.load(client, account_id)? else { return Ok(false) };
+        if rec.account_id.is_empty() || rec.account_id == CURRENT {
+            return Ok(false);
+        }
+        let cleared = self.kv.delete(&Self::attrs(client, &rec.account_id))?;
+        if cleared && self.current(client)?.as_deref() == Some(&rec.account_id) {
+            self.kv.delete(&Self::attrs(client, CURRENT))?;
+        }
         Ok(cleared)
+    }
+
+    pub fn clear_all(&self) -> Result<bool, StoreError> {
+        self.kv.delete(&Self::attrs("", ""))
     }
 }
 
@@ -171,6 +176,8 @@ impl SecretKv {
 
 impl Kv for SecretKv {
     fn put(&self, attrs: &[(&str, &str)], label: &str, value: &str) -> Result<(), StoreError> {
+        // A bridge can outlive Office. Never recreate tokens during or after full removal.
+        let _guard = crate::core::operation::launch(&crate::core::paths::Paths::from_env()).map_err(StoreError::unavailable)?;
         Self::with(|c| c.create_item(label, attrs.iter().copied().collect(), value.as_bytes(), true, "text/plain").map(|_| ()))
     }
 
@@ -187,14 +194,18 @@ impl Kv for SecretKv {
     }
 
     fn delete(&self, attrs: &[(&str, &str)]) -> Result<bool, StoreError> {
-        Self::with(|c| {
-            let items = c.search_items(attrs.iter().copied().collect())?;
-            let any = !items.is_empty();
-            for item in items {
-                item.delete()?;
+        let service = secret_service::blocking::SecretService::connect(secret_service::EncryptionType::Dh)
+            .map_err(StoreError::unavailable)?;
+        let items = service.search_items(attrs.iter().copied().collect()).map_err(StoreError::unavailable)?;
+        let mut deleted = false;
+        for item in items.unlocked.into_iter().chain(items.locked) {
+            if item.is_locked().map_err(StoreError::unavailable)? {
+                item.unlock().map_err(StoreError::unavailable)?;
             }
-            Ok(any)
-        })
+            item.delete().map_err(StoreError::unavailable)?;
+            deleted = true;
+        }
+        Ok(deleted)
     }
 }
 
@@ -244,6 +255,24 @@ mod tests {
             tenant_id: tenant.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn clearing_a_home_id_preserves_other_selections_and_foreign_items() {
+        let store = Store::new(MemKv::default());
+        store.save("c", &rec("a", "t1")).unwrap();
+        store.save("c", &rec("b", "t2")).unwrap();
+        store.save("d", &rec("a", "t1")).unwrap();
+        store.kv.put(&[("application", "another"), ("kind", "microsoft-identity")], "", "other").unwrap();
+        assert!(!store.clear("c", "a.t2").unwrap());
+        assert!(!store.clear("", "a").unwrap());
+        assert!(store.clear("c", "A.T1").unwrap());
+        assert!(store.load("c", "a").unwrap().is_none());
+        assert_eq!(store.load("c", "").unwrap().unwrap().account_id, "b");
+        assert_eq!(store.load("d", "").unwrap().unwrap().account_id, "a");
+        assert!(store.clear_all().unwrap());
+        assert_eq!(store.kv.search(&[]).unwrap().len(), 1);
+        assert!(store.accounts("").unwrap().is_empty());
     }
 
     #[test]

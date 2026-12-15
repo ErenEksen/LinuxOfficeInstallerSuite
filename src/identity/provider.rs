@@ -28,8 +28,7 @@ const MAX_CALLBACK: usize = 64 * 1024;
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Office asks by caller id for some requests; this maps it to the OAuth client id.
-const CALLER_CLIENT_IDS: &[(&str, &str)] =
-    &[("2b379600-b42b-4fe9-a59c-a312fb934935", "d3590ed6-52b3-4102-aeff-aad2292ab01c")];
+const CALLER_CLIENT_IDS: &[(&str, &str)] = &[("2b379600-b42b-4fe9-a59c-a312fb934935", "d3590ed6-52b3-4102-aeff-aad2292ab01c")];
 
 /// Legacy (MSA ticket) scope names Office requests, and their v2 equivalents.
 const SCOPE_ALIASES: &[(&str, &str)] = &[(
@@ -41,11 +40,9 @@ const SCOPE_ALIASES: &[(&str, &str)] = &[(
 const UNSUPPORTED_RESOURCES: &[&str] = &["https://events.data.microsoft.com/OneCollector/1.0/"];
 
 static CLIENT_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9.-]{1,128}$").unwrap());
-static TENANT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(common|organizations|consumers|[0-9a-fA-F-]{36})$").unwrap());
+static TENANT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(common|organizations|consumers|[0-9a-fA-F-]{36})$").unwrap());
 static STATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{32,128}$").unwrap());
-static GUID: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$").unwrap());
+static GUID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$").unwrap());
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
@@ -109,7 +106,8 @@ impl ReqwestHttp {
 
 impl Http for ReqwestHttp {
     fn post_form(&self, url: &str, form: &[(&str, &str)]) -> Result<(u16, String), String> {
-        let body: String = form.iter().map(|(k, v)| format!("{}={}", form_encode(k), form_encode(v))).collect::<Vec<_>>().join("&");
+        let body: String =
+            form.iter().map(|(k, v)| format!("{}={}", form_encode(k), form_encode(v))).collect::<Vec<_>>().join("&");
         let resp = self
             .0
             .post(url)
@@ -704,7 +702,8 @@ pub mod tests {
         let state = "a".repeat(43);
         let cb = parse_callback(&format!("ms-appx-web://microsoft.aad.brokerplugin/{OFFICE}?code=x%20y&state={state}")).unwrap();
         assert_eq!((cb.code.as_deref(), cb.client_id.as_str()), (Some("x y"), OFFICE));
-        let err = parse_callback(&format!("ms-appx-web://microsoft.aad.brokerplugin/{OFFICE}?error=access_denied&state={state}")).unwrap();
+        let err = parse_callback(&format!("ms-appx-web://microsoft.aad.brokerplugin/{OFFICE}?error=access_denied&state={state}"))
+            .unwrap();
         assert_eq!(err.error.as_deref(), Some("access_denied"));
         assert!(parse_callback(&format!("https://microsoft.aad.brokerplugin/x?code=1&state={state}")).is_err());
         assert!(parse_callback(&format!("ms-appx-web://other/x?code=1&state={state}")).is_err());

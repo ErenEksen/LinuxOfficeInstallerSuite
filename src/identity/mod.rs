@@ -35,7 +35,7 @@ use crate::desktop::mime;
 
 pub const HELPER_NAME: &str = "msoffice-identity";
 pub const HANDLER_ID: &str = "msoffice-identity.desktop";
-const HANDLER_MIME: &str = "x-scheme-handler/ms-appx-web";
+pub const HANDLER_MIME: &str = "x-scheme-handler/ms-appx-web";
 
 /// Private per-user directory for the sockets: `$XDG_RUNTIME_DIR/linux-office-installer-suite`.
 pub fn runtime_dir() -> io::Result<PathBuf> {
@@ -87,6 +87,18 @@ pub fn render_handler(paths: &Paths) -> String {
 /// Copy this binary to `~/.msoffice/bin/msoffice-identity`, write the `ms-appx-web:` URL
 /// handler and make it the default for that scheme (recorded in the ledger).
 pub fn install(paths: &Paths, ledger: &mut Ledger) -> io::Result<()> {
+    install_helper(paths)?;
+    let entry = handler_path(paths);
+    ledger.record_file(&entry, Category::Office)?;
+    write_atomic(&entry, render_handler(paths).as_bytes())?;
+    mime::apply_defaults(&paths.mimeapps(), ledger, HANDLER_ID, &[HANDLER_MIME])?;
+    if paths.mimeapps() == Paths::from_env().mimeapps() {
+        forget_portal_choice();
+    }
+    Ok(())
+}
+
+pub fn install_helper(paths: &Paths) -> io::Result<()> {
     let helper = helper_path(paths);
     let exe = std::env::current_exe()?;
     if std::fs::canonicalize(&exe).ok() != std::fs::canonicalize(&helper).ok() {
@@ -95,14 +107,6 @@ pub fn install(paths: &Paths, ledger: &mut Ledger) -> io::Result<()> {
         std::fs::copy(&exe, &tmp)?;
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
         std::fs::rename(&tmp, &helper)?;
-    }
-    let entry = handler_path(paths);
-    ledger.record_file(&entry, Category::Office)?;
-    write_atomic(&entry, render_handler(paths).as_bytes())?;
-    mime::apply_defaults(&paths.mimeapps(), ledger, HANDLER_ID, &[HANDLER_MIME])?;
-    // The portal belongs to the session, so only for the session's own home (not in tests).
-    if paths.mimeapps() == Paths::from_env().mimeapps() {
-        forget_portal_choice();
     }
     Ok(())
 }
@@ -143,10 +147,7 @@ fn notify(message: &str) {
 /// Run `msoffice-identity <command>` (or `linux-office-installer-suite identity <command>`).
 /// `None` when the arguments are not an identity command.
 pub fn run_cli(args: &[OsString]) -> Option<ExitCode> {
-    let invoked_as_helper = args
-        .first()
-        .and_then(|a| Path::new(a).file_name())
-        .is_some_and(|n| n == HELPER_NAME);
+    let invoked_as_helper = args.first().and_then(|a| Path::new(a).file_name()).is_some_and(|n| n == HELPER_NAME);
     let rest: Vec<String> = if invoked_as_helper {
         args.iter().skip(1).map(|a| a.to_string_lossy().into_owned()).collect()
     } else if args.get(1).is_some_and(|a| a == "identity") {

@@ -55,7 +55,7 @@ pub fn parse_sums(text: &str, file: &str) -> Option<String> {
 
 /// Install `release` into `runners/<tag>`. Returns the runner directory. An already
 /// installed runner is left as is.
-pub fn install_runner(
+pub(super) fn install_runner(
     client: &Client,
     paths: &Paths,
     release: &Release,
@@ -63,6 +63,7 @@ pub fn install_runner(
     log: Option<&OpLog>,
     cancel: &Cancel,
 ) -> Result<PathBuf, RunnerError> {
+    super::check_glibc(&release.tag)?;
     let dest = paths.runner(&release.tag);
     if dest.join("bin/wine").exists() {
         return Ok(dest);
@@ -155,11 +156,7 @@ fn extract(
         progress(Phase::Extract, read.get(), Some(total));
     }
     let mut tops = std::fs::read_dir(tmp)?.filter_map(|e| e.ok()).collect::<Vec<_>>();
-    if tops.len() == 1 && tops[0].file_type()?.is_dir() {
-        Ok(tops.remove(0).path())
-    } else {
-        Ok(tmp.to_path_buf())
-    }
+    if tops.len() == 1 && tops[0].file_type()?.is_dir() { Ok(tops.remove(0).path()) } else { Ok(tmp.to_path_buf()) }
 }
 
 #[cfg(test)]
@@ -220,8 +217,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::for_home(tmp.path());
         let mut phases = Vec::new();
-        let dir = install_runner(&http_client(), &paths, &release, &mut |p, _, _| phases.push(p), None, &Cancel::new())
-            .unwrap();
+        let dir = install_runner(&http_client(), &paths, &release, &mut |p, _, _| phases.push(p), None, &Cancel::new()).unwrap();
         assert_eq!(dir, paths.runner("soda-test-1"));
         assert!(crate::core::proc::is_executable(&dir.join("bin/wine")));
         assert!(dir.join("lib/wine/x86_64-unix/ntdll.so").exists());

@@ -91,7 +91,6 @@ export global AppState {
     in property <[string]> channels;
     in-out property <int> channel-index;
     in property <bool> channel-editable;
-    in-out property <int> edition-index;
     in property <[AppChoice]> apps;
     in-out property <bool> match-os;
     in-out property <string> languages;
@@ -104,13 +103,16 @@ export global AppState {
     in property <string> save-result;
     callback set-plan(int);
     callback set-channel(int);
-    callback set-edition(int);
     callback set-app(int, bool);
     callback form-changed();
     callback save-xml();
 
     // Install pipeline
     in property <bool> installing;
+    in property <bool> maintaining;
+    out property <bool> busy: installing || runner-busy || removing || maintaining;
+    in-out property <string> close-message;
+    changed busy => { if (!self.busy) { self.close-message = ""; } }
     in property <bool> install-ever-started;
     in property <[StageRow]> stages;
     in property <float> stage-progress;
@@ -136,6 +138,7 @@ export global AppState {
     callback recreate-launcher(string);
     /// Office is installed, but parts added by later versions of this app are missing.
     in property <bool> office-needs-repair;
+    in property <bool> graphics-fallback;
     callback repair-office();
     callback uninstall-office(bool);
 
@@ -150,7 +153,9 @@ export global AppState {
     in property <string> runner-error;
     callback refresh-runners();
     callback load-releases();
-    callback install-release(string);
+    in property <string> default-runner;
+    in property <bool> offer-upgrade;
+    callback install-release(string, bool);
     callback set-active-runner(string);
     callback remove-runner(string);
 
@@ -161,6 +166,16 @@ export global AppState {
     in-out property <int> office-scale-index;
     in property <string> settings-message;
     in property <string> logs-dir;
+    in-out property <int> graphics-driver;
+    in-out property <bool> fsync;
+    in-out property <bool> wine-diagnostics;
+    in-out property <bool> eagle-tracing;
+    in-out property <bool> software-rendering;
+    in-out property <bool> required-diagnostics;
+    in-out property <bool> sandbox-webview2;
+    in property <bool> supports-privacy;
+    in property <bool> supports-eagle;
+    callback runtime-changed();
     callback set-theme(int);
     callback set-default-handlers(bool);
     callback set-office-scale(int);

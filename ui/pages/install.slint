@@ -1,7 +1,7 @@
 // Install page: dependency status and the deployment form (installer-ui: Install page).
 import { Theme } from "../theme.slint";
 import { AppState } from "../state.slint";
-import { Button, AccentButton, CopyButton, CheckBox, RadioButton, ToggleSwitch, LineEdit, ComboBox, ProgressBar } from "../kit/controls.slint";
+import { Button, AccentButton, CopyButton, CheckBox, ToggleSwitch, LineEdit, ComboBox, ProgressBar } from "../kit/controls.slint";
 import { SettingsCard, Expander, InfoBar, Severity, ScrollArea } from "../kit/layout.slint";
 import { Icon } from "../kit/icon.slint";
 
@@ -51,7 +51,7 @@ export component InstallPage inherits Rectangle {
                     : "Copies the app to ~/.local/bin and adds it to your application menu.";
                 closable: true;
                 closed => { AppState.dismiss-self-install(); }
-                AccentButton { text: "Install for this user"; clicked => { AppState.self-install(); } }
+                AccentButton { text: "Install for this user"; enabled: !AppState.busy; clicked => { AppState.self-install(); } }
             }
 
             // Dependencies
@@ -67,7 +67,7 @@ export component InstallPage inherits Rectangle {
                 Button {
                     text: "Check again";
                     icon: "refresh";
-                    enabled: !AppState.deps-busy && !AppState.installing;
+                    enabled: !AppState.deps-busy && !AppState.busy;
                     clicked => { AppState.check-deps(); }
                 }
             }
@@ -100,7 +100,7 @@ export component InstallPage inherits Rectangle {
                     : AppState.support-explanation;
                 if AppState.deps-can-auto-install: AccentButton {
                     text: "Install packages";
-                    enabled: !AppState.deps-busy && !AppState.installing;
+                    enabled: !AppState.deps-busy && !AppState.busy;
                     clicked => { AppState.dialog = "deps"; }
                 }
                 if !AppState.deps-can-auto-install: Button {
@@ -138,12 +138,12 @@ export component InstallPage inherits Rectangle {
             SettingsCard {
                 icon: "apps";
                 header: "Plan";
-                description: "The Microsoft 365 plan or Office 2024 edition your account holds.";
+                description: "Choose your licensed Microsoft 365 or Office 2024 plan. Office installs in 64-bit mode.";
                 ComboBox {
                     width: 360px;
                     model: AppState.plans;
                     current-index <=> AppState.plan-index;
-                    enabled: !AppState.installing;
+                    enabled: !AppState.busy;
                     selected(i) => { AppState.set-plan(i); }
                 }
             }
@@ -157,25 +157,8 @@ export component InstallPage inherits Rectangle {
                     width: 220px;
                     model: AppState.channels;
                     current-index <=> AppState.channel-index;
-                    enabled: AppState.channel-editable && !AppState.installing;
+                    enabled: AppState.channel-editable && !AppState.busy;
                     selected(i) => { AppState.set-channel(i); }
-                }
-            }
-            SettingsCard {
-                icon: "sliders";
-                header: "Architecture";
-                description: "64-bit is recommended.";
-                RadioButton {
-                    text: "64-bit";
-                    checked: AppState.edition-index == 0;
-                    enabled: !AppState.installing;
-                    clicked => { AppState.set-edition(0); }
-                }
-                RadioButton {
-                    text: "32-bit";
-                    checked: AppState.edition-index == 1;
-                    enabled: !AppState.installing;
-                    clicked => { AppState.set-edition(1); }
                 }
             }
             if AppState.arch-error != "": InfoBar {
@@ -201,7 +184,7 @@ export component InstallPage inherits Rectangle {
                         CheckBox {
                             text: app.label;
                             checked: app.checked;
-                            enabled: !AppState.installing;
+                            enabled: !AppState.busy;
                             width: 200px;
                             toggled(v) => { AppState.set-app(i, v); }
                         }
@@ -218,7 +201,7 @@ export component InstallPage inherits Rectangle {
                 description: "Uses your system language, with English (en-us) as a fallback and always installed.";
                 ToggleSwitch {
                     checked <=> AppState.match-os;
-                    enabled: !AppState.installing;
+                    enabled: !AppState.busy;
                     toggled => { AppState.form-changed(); }
                 }
             }
@@ -229,7 +212,7 @@ export component InstallPage inherits Rectangle {
                     width: 260px;
                     text <=> AppState.languages;
                     placeholder: "en-us";
-                    enabled: !AppState.installing;
+                    enabled: !AppState.busy;
                     edited => { AppState.form-changed(); }
                 }
             }
@@ -244,12 +227,12 @@ export component InstallPage inherits Rectangle {
                     Text { text: "Office updates"; font-size: Theme.body; color: Theme.text; vertical-alignment: center; }
                     ToggleSwitch {
                         checked <=> AppState.updates-enabled;
-                        enabled: !AppState.installing;
+                        enabled: !AppState.busy;
                         toggled => { AppState.form-changed(); }
                     }
                 }
                 Text {
-                    text: "Off by default: updates can replace a build that works under Wine.";
+                    text: "Updates are off by default. A new build may break Wine compatibility. Click-to-Run DLLs are checked on launch.";
                     font-size: Theme.caption;
                     color: Theme.text-secondary;
                     wrap: word-wrap;
@@ -258,7 +241,7 @@ export component InstallPage inherits Rectangle {
                     Text { text: "Show the Office setup window"; font-size: Theme.body; color: Theme.text; vertical-alignment: center; }
                     ToggleSwitch {
                         checked <=> AppState.display-full;
-                        enabled: !AppState.installing;
+                        enabled: !AppState.busy;
                         toggled => { AppState.form-changed(); }
                     }
                 }
@@ -266,12 +249,16 @@ export component InstallPage inherits Rectangle {
                     Text { text: "Setup logging"; font-size: Theme.body; color: Theme.text; vertical-alignment: center; }
                     ToggleSwitch {
                         checked <=> AppState.logging;
-                        enabled: !AppState.installing;
+                        enabled: !AppState.busy;
                         toggled => { AppState.form-changed(); }
                     }
                 }
             }
 
+            if !AppState.sandbox-webview2: InfoBar {
+                severity: Severity.caution;
+                message: "Office web add-ins use WebView2 without its Chromium sandbox for Wine compatibility. Only open trusted content. You can enable the sandbox in Settings.";
+            }
             // Footer
             Rectangle { height: 16px; }
             HorizontalLayout {
@@ -282,7 +269,7 @@ export component InstallPage inherits Rectangle {
                 AccentButton {
                     text: AppState.installing ? "Installing…" : "Install";
                     icon: "install";
-                    enabled: !AppState.installing && AppState.arch-error == "" && AppState.deps-checked;
+                    enabled: !AppState.busy && AppState.arch-error == "" && AppState.deps-checked;
                     clicked => {
                         if (!AppState.deps-ready && AppState.deps-can-auto-install) {
                             AppState.dialog = "deps-install";

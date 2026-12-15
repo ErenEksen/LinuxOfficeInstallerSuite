@@ -2,8 +2,7 @@
 //!
 //! Stages run in order on the worker thread; each reports its status. A failure stops the
 //! pipeline with the stage's error, exit code and log; later stages stay pending. Cancel
-//! stops the current operation and every Wine process of the prefix; finished stages and
-//! resumable prefix steps are kept.
+//! stops only the prefix in use. Finished stages and resumable prefix steps are kept.
 
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -60,7 +59,7 @@ impl Stage {
 
     /// Whether the stage runs when repairing an existing installation.
     pub fn runs_in_repair(self) -> bool {
-        matches!(self, Stage::Prefix | Stage::PostFixes | Stage::Detect | Stage::Launchers)
+        matches!(self, Stage::Prefix | Stage::Service | Stage::PostFixes | Stage::Detect | Stage::Launchers)
     }
 
     pub fn title(self) -> &'static str {
@@ -95,7 +94,7 @@ pub enum Status {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Outcome {
-    Success { apps: Vec<App>, generic_icons: Vec<App>, log: PathBuf },
+    Success { warnings: Vec<String>, apps: Vec<App>, generic_icons: Vec<App>, log: PathBuf },
     Failed { stage: Stage, message: String, exit_code: Option<i32>, log: PathBuf, setup_log: Option<PathBuf> },
     Cancelled { stage: Stage, log: PathBuf },
 }
@@ -121,6 +120,12 @@ pub struct Options {
     /// Bring an existing installation up to date: only the prefix steps it is missing, the
     /// post-install fixes and the desktop integration run; Office itself is not reinstalled.
     pub repair: bool,
+}
+
+impl Options {
+    fn product_id<'a>(&self, saved: Option<&'a str>) -> Option<&'a str> {
+        if self.repair { saved.filter(|id| !id.is_empty()) } else { Some(self.deployment.plan.product_id()) }
+    }
 }
 
 struct Fail {
@@ -174,11 +179,12 @@ struct Ctx<'a> {
     opts: &'a Options,
     /// The pre-downloaded Office files, when that worked (Stage::Source).
     source: Option<LocalSource>,
+    warnings: Vec<String>,
 }
 
 impl Ctx<'_> {
     fn wine(&self) -> Wine {
-        Wine::new(self.paths.active_runner_link(), self.paths.prefix())
+        Wine::new(self.paths.active_runner_link(), self.paths.prefix()).with_runtime(self.config.get().runtime)
     }
 
     fn check_cancel(&self) -> Result<(), Fail> {
@@ -194,6 +200,18 @@ pub fn run_install(
     cancel: &Cancel,
     emit: &mut dyn FnMut(Event),
 ) -> Outcome {
+    let _guard = match crate::core::operation::exclusive(paths) {
+        Ok(guard) => guard,
+        Err(e) => {
+            return Outcome::Failed {
+                stage: Stage::Deps,
+                message: e.to_string(),
+                exit_code: None,
+                log: paths.logs(),
+                setup_log: None,
+            };
+        }
+    };
     let log = match OpLog::create(&paths.logs(), "install") {
         Ok(l) => l,
         Err(e) => {
@@ -224,15 +242,27 @@ pub fn run_install(
         emit,
         opts,
         source: None,
+        warnings: Vec::new(),
     };
 
     // Refuse mixed architectures before touching anything.
-    if let Err(m) = config_xml::check_architecture(&opts.deployment, config_xml::installed_edition_in(&paths.prefix())) {
+    if let Err(m) = config_xml::check_architecture(&paths.prefix()) {
         (ctx.emit)(Event::Stage(Stage::Deps, Status::Failed));
         log.line(&m);
         return Outcome::Failed { stage: Stage::Deps, message: m, exit_code: None, log: log.path().into(), setup_log: None };
     }
 
+    let saved = config.get();
+    let Some(product) = opts.product_id(saved.install.product_id.as_deref()) else {
+        return Outcome::Failed {
+            stage: Stage::PostFixes,
+            message: "Cannot repair without the installed product ID. Check your saved installation settings.".into(),
+            exit_code: None,
+            log: log.path().into(),
+            setup_log: None,
+        };
+    };
+    let mut prefix_started = false;
     let mut apps = Vec::new();
     let mut generic_icons = Vec::new();
     for stage in Stage::ALL {
@@ -247,20 +277,27 @@ pub fn run_install(
             Stage::Deps => stage_deps(&mut ctx),
             Stage::Runner => stage_runner(&mut ctx),
             Stage::SelfCheck => stage_selfcheck(&mut ctx),
-            Stage::Prefix => stage_prefix(&mut ctx),
+            Stage::Prefix => {
+                if let Some(tag) = runner::active::active(paths) {
+                    runner::check_glibc(&tag)?;
+                }
+                if saved.install.office_installed {
+                    desktop::launcher::upgrade(paths, saved.runtime)?;
+                }
+                prefix_started = true;
+                stage_prefix(&mut ctx)
+            }
             Stage::Odt => stage_odt(&mut ctx),
             Stage::Source => stage_source(&mut ctx),
             Stage::Service => stage_service(&mut ctx),
             Stage::Setup => stage_setup(&mut ctx),
             Stage::PostFixes => {
-                postinstall::apply(&ctx.wine(), opts.deployment.plan.product_id(), &log, cancel).map_err(Fail::from).and_then(|()| {
-                    match opts.office_dpi {
-                        Some(dpi) => ctx
-                            .wine()
-                            .reg_import(&crate::prefix::display::dpi_entries(dpi), Some(&log), cancel)
-                            .map_err(|e| Fail::msg(format!("setting the display scaling failed: {e}"))),
-                        None => Ok(()),
-                    }
+                postinstall::apply(&ctx.wine(), product, &log, cancel).map_err(Fail::from).and_then(|()| match opts.office_dpi {
+                    Some(dpi) => ctx
+                        .wine()
+                        .reg_import(&crate::prefix::display::dpi_entries(dpi), Some(&log), cancel)
+                        .map_err(|e| Fail::msg(format!("setting the display scaling failed: {e}"))),
+                    None => Ok(()),
                 })
             }
             Stage::Detect => {
@@ -273,6 +310,7 @@ pub fn run_install(
                 }
             }
             Stage::Launchers => {
+                desktop::launcher::save_runtime(paths, saved.runtime)?;
                 let r = desktop::install_office_integration(paths, &apps, opts.default_handlers, cancel)?;
                 generic_icons = r.generic_icons;
                 Ok(())
@@ -284,7 +322,7 @@ pub fn run_install(
                 (ctx.emit)(Event::Stage(stage, Status::Done));
             }
             Err(f) => {
-                if stage.index() >= Stage::SelfCheck.index() && ctx.paths.active_runner_link().exists() {
+                if prefix_started && ctx.paths.active_runner_link().exists() {
                     log.line("stopping all Wine processes of the prefix");
                     ctx.wine().kill_all();
                 }
@@ -309,11 +347,13 @@ pub fn run_install(
     ctx.wine().kill_all();
     config.update(|c| {
         c.install.office_installed = true;
-        c.install.product_id = Some(opts.deployment.plan.product_id().into());
-        c.deployment = opts.deployment.clone();
+        if !opts.repair {
+            c.install.product_id = Some(product.into());
+            c.deployment = opts.deployment.clone();
+        }
     });
     log.line("finished");
-    Outcome::Success { apps, generic_icons, log: log.path().into() }
+    Outcome::Success { warnings: ctx.warnings, apps, generic_icons, log: log.path().into() }
 }
 
 fn stage_deps(ctx: &mut Ctx) -> Result<(), Fail> {
@@ -344,11 +384,12 @@ fn stage_deps(ctx: &mut Ctx) -> Result<(), Fail> {
     let pkgs = report.packages();
     (ctx.emit)(Event::Detail(format!("Installing {} packages", pkgs.len())));
     let emit = &mut *ctx.emit;
-    deps::install::run_install(report.family(), &pkgs, &ctx.log, &mut |_, l| emit(Event::Line(l.into())), ctx.cancel)
-        .map_err(|e| match e {
+    deps::install::run_install(report.family(), &pkgs, &ctx.log, &mut |_, l| emit(Event::Line(l.into())), ctx.cancel).map_err(
+        |e| match e {
             deps::install::InstallError::Proc(ProcError::Cancelled) => Fail::cancelled(),
             other => Fail::msg(other),
-        })?;
+        },
+    )?;
     let after = deps::check();
     if after.ready() {
         Ok(())
@@ -419,7 +460,8 @@ fn stage_selfcheck(ctx: &mut Ctx) -> Result<(), Fail> {
 }
 
 fn stage_prefix(ctx: &mut Ctx) -> Result<(), Fail> {
-    let total = prefix::setup_steps().len();
+    let total = prefix::setup_steps(true).len();
+    let wine = ctx.wine();
     let emit = &mut *ctx.emit;
     // Both closures below need the sink; route them through a channel-free shared cell.
     let sink = std::cell::RefCell::new(emit);
@@ -431,11 +473,12 @@ fn stage_prefix(ctx: &mut Ctx) -> Result<(), Fail> {
     };
     let mut pctx = PrefixCtx {
         paths: ctx.paths,
-        wine: Wine::new(ctx.paths.active_runner_link(), ctx.paths.prefix()),
+        wine,
         client: &ctx.client,
         log: &ctx.log,
         cancel: ctx.cancel,
         report: &mut report,
+        warnings: &mut ctx.warnings,
     };
     let mut on_step = |e: StepEvent, title: &str| {
         if let StepEvent::Started(i) = e {
@@ -508,32 +551,32 @@ fn stage_service(ctx: &mut Ctx) -> Result<(), Fail> {
     if odt::service_ok(out.status.code()) {
         Ok(())
     } else {
-        Err(Fail {
-            exit_code: out.status.code(),
-            ..Fail::msg(format!("registering ClickToRunSvc failed:\n{}", out.tail(10)))
-        })
+        Err(Fail { exit_code: out.status.code(), ..Fail::msg(format!("registering ClickToRunSvc failed:\n{}", out.tail(10))) })
     }
 }
 
 fn stage_setup(ctx: &mut Ctx) -> Result<(), Fail> {
     let win_source = ctx.source.as_ref().map(|s| (s.windows_path(), s.version.clone()));
-    let xml = ctx
-        .opts
-        .deployment
-        .render_with(win_source.as_ref().map(|(path, version)| InstallSource { path, version }));
+    let xml = ctx.opts.deployment.render_with(win_source.as_ref().map(|(path, version)| InstallSource { path, version }));
     let win_config = config_xml::write_config(ctx.paths, &xml)?;
     ctx.log.line(&format!("Configuration.xml:\n{xml}"));
     let wine = ctx.wine();
-    let cmd = wine.wine([r"C:\windows\temp\office-deployment-tool\setup.exe", "/configure", win_config]);
+    let setup = odt::verified_setup(&wine)?;
+    let cmd = wine.wine([setup, "/configure", win_config]);
     let started = SystemTime::now() - Duration::from_secs(2);
     let mut follower = LogFollower::for_prefix(&ctx.paths.prefix(), LOG_DIR_IN_DRIVE_C, started);
 
     let (tx, rx) = mpsc::channel::<String>();
     let (log, cancel) = (ctx.log.clone(), ctx.cancel.clone());
     let worker = std::thread::spawn(move || {
-        run(&cmd, Some(&log), &mut |_: Stream, l: &str| {
-            let _ = tx.send(l.to_string());
-        }, &cancel)
+        run(
+            &cmd,
+            Some(&log),
+            &mut |_: Stream, l: &str| {
+                let _ = tx.send(l.to_string());
+            },
+            &cancel,
+        )
     });
     let mut last = None;
     loop {
@@ -574,6 +617,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn repair_uses_only_the_saved_product() {
+        let mut opts = Options {
+            deployment: DeploymentConfig::default(),
+            install_deps: false,
+            default_handlers: false,
+            office_dpi: None,
+            repair: true,
+        };
+        let product = Some("ProPlus2024Retail");
+        assert_eq!(opts.product_id(product), product);
+        assert!(opts.product_id(None).is_none());
+        assert!(opts.product_id(Some("")).is_none());
+        opts.repair = false;
+        assert_eq!(opts.product_id(product), Some("O365HomePremRetail"));
+    }
+
+    #[test]
+    fn maintenance_lock_blocks_install_before_any_step_or_wine_call() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::for_home(tmp.path());
+        paths.ensure_layout().unwrap();
+        let _launch = crate::core::operation::launch(&paths).unwrap();
+        let cfg = SharedConfig::new(Default::default(), paths.config_file());
+        let opts = Options {
+            deployment: DeploymentConfig::default(),
+            install_deps: false,
+            default_handlers: false,
+            office_dpi: None,
+            repair: false,
+        };
+        let outcome = run_install(&paths, &cfg, &opts, &Cancel::new(), &mut |_| panic!("install started"));
+        assert!(matches!(outcome, Outcome::Failed { stage: Stage::Deps, .. }));
+        assert_eq!(std::fs::read_dir(paths.logs()).unwrap().count(), 0);
+    }
+
+    #[test]
     fn stage_order_matches_the_spec() {
         let titles: Vec<&str> = Stage::ALL.iter().map(|s| s.title()).collect();
         assert_eq!(titles.len(), 11);
@@ -598,31 +677,35 @@ mod live {
     fn live_pipeline() {
         let paths = Paths::from_env();
         let config = SharedConfig::new(Config::load(&paths.config_file()).config, paths.config_file());
-        let opts = Options { deployment: DeploymentConfig::default(), install_deps: false, default_handlers: false, office_dpi: None, repair: false };
+        let opts = Options {
+            deployment: DeploymentConfig::default(),
+            install_deps: false,
+            default_handlers: false,
+            office_dpi: None,
+            repair: false,
+        };
         let cancel = Cancel::new();
         let cancel_at: Option<f32> = std::env::var("LOIS_CANCEL_AT").ok().and_then(|v| v.parse().ok());
         let mut percents = Vec::new();
         let mut current = Stage::Deps;
         let c2 = cancel.clone();
-        let outcome = run_install(&paths, &config, &opts, &cancel, &mut |e| {
-            match &e {
-                Event::Stage(s, st) if *st != Status::Pending => {
-                    current = *s;
-                    eprintln!("[stage] {} -> {st:?}", s.title());
-                }
-                Event::Detail(d) => eprintln!("[detail] {d}"),
-                Event::Progress(Some(p)) if current == Stage::Setup => {
-                    let pct = (p * 100.0).round();
-                    if percents.last() != Some(&pct) {
-                        percents.push(pct);
-                        eprintln!("[setup] {pct}%");
-                    }
-                    if cancel_at.is_some_and(|c| pct >= c) {
-                        c2.cancel();
-                    }
-                }
-                _ => {}
+        let outcome = run_install(&paths, &config, &opts, &cancel, &mut |e| match &e {
+            Event::Stage(s, st) if *st != Status::Pending => {
+                current = *s;
+                eprintln!("[stage] {} -> {st:?}", s.title());
             }
+            Event::Detail(d) => eprintln!("[detail] {d}"),
+            Event::Progress(Some(p)) if current == Stage::Setup => {
+                let pct = (p * 100.0).round();
+                if percents.last() != Some(&pct) {
+                    percents.push(pct);
+                    eprintln!("[setup] {pct}%");
+                }
+                if cancel_at.is_some_and(|c| pct >= c) {
+                    c2.cancel();
+                }
+            }
+            _ => {}
         });
         eprintln!("outcome: {outcome:?}");
         if cancel_at.is_some() {

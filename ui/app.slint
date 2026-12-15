@@ -1,7 +1,7 @@
 // Application shell (installer-ui: Application shell).
 import { Theme, ThemeMode, Metrics } from "theme.slint";
 import { AppState, Page, AppChoice, StageRow, OfficeAppRow, RunnerRow, ReleaseRow } from "state.slint";
-import { NavPane, NavItem, ContentDialog, ScrollArea } from "kit/layout.slint";
+import { NavPane, NavItem, ContentDialog, InfoBar, ScrollArea } from "kit/layout.slint";
 import { CheckBox, LineEdit } from "kit/controls.slint";
 import { TitleBar, ResizeEdges } from "kit/chrome.slint";
 import { InstallPage } from "pages/install.slint";
@@ -150,7 +150,7 @@ export component AppWindow inherits Window {
         close-text: "Keep installing";
         primary-clicked => { AppState.cancel-install(); AppState.dialog = ""; }
         close-clicked => { AppState.dialog = ""; }
-        DialogText { text: "Office setup and every Wine process of the prefix are stopped. Finished steps are kept, so the next installation continues from there."; }
+        DialogText { text: "Setup stops and completed steps are kept. The Wine self-check uses its own temporary prefix."; }
     }
     if AppState.dialog == "uninstall-office": ContentDialog {
         title: "Uninstall Office?";
@@ -187,16 +187,16 @@ export component AppWindow inherits Window {
         primary-clicked => { AppState.remove-app(AppState.dialog-check); AppState.dialog = ""; }
         close-clicked => { AppState.dialog = ""; }
         DialogText { text: "Removes this app, its menu entry, its icon and its settings. Office keeps working unless you also remove it below."; }
-        CheckBox { text: "Also remove Office (~/.msoffice and the Office launchers)"; checked <=> AppState.dialog-check; }
+        CheckBox { text: "Also remove Office, its files, launchers and stored sign-ins"; checked <=> AppState.dialog-check; }
     }
     if AppState.dialog == "remove-everything": ContentDialog {
         title: "Remove everything?";
         primary-text: "Remove everything";
         primary-clicked => { AppState.remove-everything(); AppState.dialog = ""; }
         close-clicked => { AppState.dialog = ""; }
-        DialogText { text: "Open Office apps are closed first. Then this is deleted:"; }
+        DialogText { text: "Save and close Office first. Removal includes your stored Office sign-ins and these files."; }
         DialogText {
-            text: "• ~/.msoffice: Office, the Wine prefix, Wine runners, downloads and logs\n• The Office launchers, their icons and file associations (your previous defaults come back)\n• This app in ~/.local/bin, its menu entry, icon and settings";
+            text: "• ~/.msoffice including Office, the Wine prefix, Wine runners, downloads and logs\n• The Office launchers, their icons and file associations (your previous defaults come back)\n• This app in ~/.local/bin, its menu entry, icon and settings";
             color: Theme.text-secondary;
         }
         DialogText { text: "Files saved inside the Wine C: drive (for example its Documents folder, when it isn't linked to your home folder) are deleted too. Files elsewhere in your home folder are not touched. The app closes when it's done. This can't be undone."; }
@@ -206,6 +206,16 @@ export component AppWindow inherits Window {
         close-text: "Close";
         close-clicked => { AppState.dialog = ""; }
         ReleaseList { }
+    }
+
+    if AppState.busy && AppState.close-message != "": InfoBar {
+        x: (parent.width - self.width) / 2;
+        y: title-bar.height + 8px;
+        width: min(600px, parent.width - 32px);
+        height: self.preferred-height;
+        message: AppState.close-message;
+        closable: true;
+        closed => { AppState.close-message = ""; }
     }
 
     // Window chrome sits above the dialogs, so the window can still be moved, minimized or

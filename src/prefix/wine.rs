@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 use crate::core::Cancel;
+use crate::core::config::{GraphicsDriver, Runtime};
 use crate::core::proc::{Cmd, OpLog, Output, ProcError, Stream, run, run_checked};
 
 /// Menu builder off for every process we start, so Wine never writes its own launchers
@@ -15,6 +16,7 @@ pub struct Wine {
     /// Runner root, containing `bin/wine`.
     pub runner: PathBuf,
     pub prefix: PathBuf,
+    pub runtime: Runtime,
 }
 
 #[cfg(test)]
@@ -40,9 +42,26 @@ pub enum WinVersion {
     Win10,
 }
 
+fn runtime_env(mut cmd: Cmd, runtime: Runtime, wayland: bool, x11: bool) -> Cmd {
+    if runtime.fsync {
+        cmd = cmd.env("WINEFSYNC", "1").env("PROTON_NO_NTSYNC", "1");
+    }
+    match runtime.graphics {
+        GraphicsDriver::NativeWayland if wayland => cmd.env_remove("DISPLAY").env("WINE_USE_EGL", "1"),
+        GraphicsDriver::Auto if wayland && !x11 => cmd.env("WINE_USE_EGL", "1"),
+        GraphicsDriver::X11 => cmd.env_remove("WAYLAND_DISPLAY"),
+        _ => cmd,
+    }
+}
+
 impl Wine {
     pub fn new(runner: impl Into<PathBuf>, prefix: impl Into<PathBuf>) -> Self {
-        Self { runner: runner.into(), prefix: prefix.into() }
+        Self { runner: runner.into(), prefix: prefix.into(), runtime: Runtime::default() }
+    }
+
+    pub fn with_runtime(mut self, runtime: Runtime) -> Self {
+        self.runtime = runtime;
+        self
     }
 
     pub fn bin(&self, name: &str) -> PathBuf {
@@ -51,15 +70,32 @@ impl Wine {
 
     /// A command with the prefix environment set. `program` is a file in the runner's `bin/`.
     pub fn tool(&self, program: &str) -> Cmd {
-        Cmd::new(self.bin(program))
+        let cmd = Cmd::new(self.bin(program))
             .env("WINEPREFIX", &self.prefix)
             .env("WINEARCH", "win64")
             .env("WINEDLLOVERRIDES", BASE_OVERRIDES)
-            .env("WINEDEBUG", "fixme-all")
+            .env("WINEDEBUG", if self.runtime.wine_diagnostics { "err+all,warn+all" } else { "-all" })
             // Never let a caller's Wine settings leak into our prefix.
             .env_remove("WINELOADER")
             .env_remove("WINESERVER")
             .env_remove("WINEDLLPATH")
+            .env_remove("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
+            .env_remove("WINEESYNC")
+            .env_remove("WINEFSYNC")
+            .env_remove("PROTON_NO_NTSYNC")
+            .env_remove("WINE_USE_EGL");
+        let wayland = std::env::var_os("WAYLAND_DISPLAY").filter(|d| !d.is_empty()).is_some_and(|display| {
+            use std::os::unix::fs::FileTypeExt;
+            let path = PathBuf::from(display);
+            let path = if path.is_absolute() {
+                path
+            } else {
+                let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") else { return false };
+                PathBuf::from(dir).join(path)
+            };
+            path.metadata().is_ok_and(|m| m.file_type().is_socket())
+        });
+        runtime_env(cmd, self.runtime, wayland, std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty()))
     }
 
     /// `wine <args…>`
@@ -108,12 +144,8 @@ impl Wine {
         let name = format!("lois-import-{}.reg", std::process::id());
         let file = temp.join(&name);
         std::fs::write(&file, render_reg_file(entries))?;
-        let result = run_checked(
-            &self.wine(["reg", "import", &format!("C:\\windows\\temp\\{name}")]),
-            log,
-            &mut |_, _| {},
-            cancel,
-        );
+        let result =
+            run_checked(&self.wine(["reg", "import", &format!("C:\\windows\\temp\\{name}")]), log, &mut |_, _| {}, cancel);
         let _ = std::fs::remove_file(&file);
         result.map(|_| ())
     }
@@ -206,6 +238,7 @@ pub fn windows_version_entries(v: WinVersion) -> Vec<(String, String, RegData)> 
 pub enum RegData {
     Sz(String),
     Dword(u32),
+    Delete,
 }
 
 /// Render a `.reg` file (UTF-16LE with BOM, as `reg import` expects for version 5.00).
@@ -220,6 +253,7 @@ pub fn render_reg_file(entries: &[(String, String, RegData)]) -> Vec<u8> {
         }
         let value = match data {
             RegData::Sz(s) => format!("\"{}\"", esc(s)),
+            RegData::Delete => "-".into(),
             RegData::Dword(d) => format!("dword:{d:08x}"),
         };
         text.push_str(&format!("\"{}\"={value}\r\n", esc(name)));
@@ -249,7 +283,6 @@ pub fn parse_reg_query(text: &str, value: &str) -> Option<String> {
     None
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,14 +302,24 @@ mod tests {
     fn builds_reg_commands() {
         let w = Wine::new("/r", "/p");
         let c = w.set_override("gdiplus", "native");
-        assert_eq!(
-            c.display(),
-            r"/r/bin/wine reg add 'HKCU\Software\Wine\DllOverrides' /v gdiplus /t REG_SZ /d native /f"
-        );
+        assert_eq!(c.display(), r"/r/bin/wine reg add 'HKCU\Software\Wine\DllOverrides' /v gdiplus /t REG_SZ /d native /f");
         assert!(c.env.iter().any(|(k, v)| k == "WINEPREFIX" && v == "/p"));
         assert!(c.env.iter().any(|(k, v)| k == "WINEDLLOVERRIDES" && v == BASE_OVERRIDES));
         let d = w.reg_delete(r"HKCU\Software\Wine\Direct2D", Some("max_version_factory"));
         assert!(d.display().ends_with("/v max_version_factory /f"));
+    }
+
+    #[test]
+    fn graphics_fallback_and_sync_are_explicit() {
+        let cfg = Runtime::default();
+        let wayland = runtime_env(Cmd::new("wine"), cfg, true, true);
+        assert!(wayland.env_remove.iter().any(|k| k == "DISPLAY"));
+        assert_eq!(wayland.env, [("WINE_USE_EGL".into(), "1".into())]);
+        assert!(runtime_env(Cmd::new("wine"), cfg, false, true).env.is_empty());
+        let x11 = Runtime { graphics: GraphicsDriver::X11, fsync: true, ..cfg };
+        let cmd = runtime_env(Cmd::new("wine"), x11, true, true);
+        assert_eq!(cmd.env, [("WINEFSYNC".into(), "1".into()), ("PROTON_NO_NTSYNC".into(), "1".into())]);
+        assert!(runtime_env(Cmd::new("wine"), Runtime { graphics: GraphicsDriver::Auto, ..cfg }, true, true).env.is_empty());
     }
 
     /// `cargo test -- --ignored live_wine_helpers` (uses the active runner of the test system).

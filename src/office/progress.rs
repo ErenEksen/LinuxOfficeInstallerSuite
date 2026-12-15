@@ -43,13 +43,7 @@ impl LogFollower {
     }
 
     pub fn new(dirs: Vec<PathBuf>, since: SystemTime) -> Self {
-        Self {
-            dirs,
-            since,
-            tails: HashMap::new(),
-            re: Regex::new(r"total progress is now ([0-9]+)").unwrap(),
-            percent: None,
-        }
+        Self { dirs, since, tails: HashMap::new(), re: Regex::new(r"total progress is now ([0-9]+)").unwrap(), percent: None }
     }
 
     /// The most recently modified log being followed (shown when setup fails).
@@ -134,9 +128,9 @@ fn feed(tail: &mut Tail, chunk: &[u8]) -> Vec<String> {
     };
     let text = if utf16 {
         let bytes = std::mem::take(&mut tail.bytes);
-        let even = bytes.len() & !1;
-        let mut units: Vec<u16> = bytes[..even].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        let mut keep = bytes[even..].to_vec();
+        let (pairs, remainder) = bytes.as_chunks::<2>();
+        let mut units: Vec<u16> = pairs.iter().copied().map(u16::from_le_bytes).collect();
+        let mut keep = remainder.to_vec();
         // Hold back a trailing high surrogate until its pair arrives.
         if let Some(&last) = units.last()
             && (0xD800..0xDC00).contains(&last)
@@ -192,8 +186,7 @@ mod tests {
         let bytes = utf16(SAMPLE, true);
         // Every split point, including odd bytes and the middle of the surrogate pair.
         for cut in 1..bytes.len() {
-            let mut t = Tail::default();
-            t.offset = cut as u64;
+            let mut t = Tail { offset: cut as u64, ..Default::default() };
             let mut lines = feed(&mut t, &bytes[..cut]);
             t.offset = bytes.len() as u64;
             lines.extend(feed(&mut t, &bytes[cut..]));

@@ -233,14 +233,19 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let d = tmp.path().join("ld.so.conf.d");
         std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(tmp.path().join("ld.so.conf"), "# comment\ninclude ld.so.conf.d/*.conf\n/opt/a:/opt/b, /opt/c=libc6\nhwcap 0 nosegneg\n").unwrap();
+        std::fs::write(
+            tmp.path().join("ld.so.conf"),
+            "# comment\ninclude ld.so.conf.d/*.conf\n/opt/a:/opt/b, /opt/c=libc6\nhwcap 0 nosegneg\n",
+        )
+        .unwrap();
         std::fs::write(d.join("10-lib32.conf"), "/usr/lib32\n").unwrap();
         std::fs::write(d.join("20-local.conf"), "/usr/local/lib # trailing\n").unwrap();
         std::fs::write(d.join("readme.txt"), "/not/included\n").unwrap();
         // Self-include ends at the depth limit.
         std::fs::write(d.join("30-loop.conf"), format!("include {}\n", d.join("30-loop.conf").display())).unwrap();
         let dirs = ld_so_conf_dirs(&tmp.path().join("ld.so.conf"));
-        let want: Vec<PathBuf> = ["/usr/lib32", "/usr/local/lib", "/opt/a", "/opt/b", "/opt/c"].iter().map(PathBuf::from).collect();
+        let want: Vec<PathBuf> =
+            ["/usr/lib32", "/usr/local/lib", "/opt/a", "/opt/b", "/opt/c"].iter().map(PathBuf::from).collect();
         assert_eq!(dirs, want);
         assert!(ld_so_conf_dirs(&tmp.path().join("missing")).is_empty());
     }

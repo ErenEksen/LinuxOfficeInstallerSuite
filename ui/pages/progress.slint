@@ -61,6 +61,10 @@ export component ProgressPage inherits Rectangle {
                 wrap: word-wrap;
             }
 
+            if AppState.result-kind == 1 && AppState.result-message != "": InfoBar {
+                severity: Severity.caution;
+                message: AppState.result-message;
+            }
             if AppState.result-kind == 1: InfoBar {
                 severity: Severity.success;
                 title: "Office is installed";

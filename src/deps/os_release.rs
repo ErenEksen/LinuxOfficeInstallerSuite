@@ -90,10 +90,7 @@ pub fn parse(text: &str) -> OsRelease {
             _ => {}
         }
     }
-    let family = std::iter::once(&id)
-        .chain(&id_like)
-        .find_map(|i| Family::from_id(i))
-        .unwrap_or(Family::Unknown);
+    let family = std::iter::once(&id).chain(&id_like).find_map(|i| Family::from_id(i)).unwrap_or(Family::Unknown);
     if pretty_name.is_empty() {
         pretty_name = if id.is_empty() { "Linux".into() } else { id.clone() };
     }
@@ -115,11 +112,7 @@ pub fn detect() -> OsRelease {
 }
 
 pub fn detect_from(candidates: &[&Path]) -> OsRelease {
-    candidates
-        .iter()
-        .find_map(|p| std::fs::read_to_string(p).ok())
-        .map(|t| parse(&t))
-        .unwrap_or_else(|| parse(""))
+    candidates.iter().find_map(|p| std::fs::read_to_string(p).ok()).map(|t| parse(&t)).unwrap_or_else(|| parse(""))
 }
 
 #[cfg(test)]
@@ -130,13 +123,33 @@ mod tests {
         ("Arch", "NAME=\"Arch Linux\"\nPRETTY_NAME=\"Arch Linux\"\nID=arch\nBUILD_ID=rolling\n", Family::Arch),
         ("CachyOS", "NAME=\"CachyOS Linux\"\nPRETTY_NAME=\"CachyOS\"\nID=cachyos\nID_LIKE=arch\n", Family::Arch),
         ("Manjaro", "NAME=\"Manjaro Linux\"\nID=manjaro\nID_LIKE=arch\nPRETTY_NAME=\"Manjaro Linux\"\n", Family::Arch),
-        ("Fedora", "NAME=\"Fedora Linux\"\nVERSION_ID=42\nID=fedora\nPRETTY_NAME=\"Fedora Linux 42 (Workstation Edition)\"\n", Family::Fedora),
-        ("Nobara", "NAME=\"Nobara Linux\"\nID=nobara\nID_LIKE=\"rhel centos fedora\"\nPRETTY_NAME=\"Nobara Linux 42 (KDE Plasma)\"\n", Family::Fedora),
+        (
+            "Fedora",
+            "NAME=\"Fedora Linux\"\nVERSION_ID=42\nID=fedora\nPRETTY_NAME=\"Fedora Linux 42 (Workstation Edition)\"\n",
+            Family::Fedora,
+        ),
+        (
+            "Nobara",
+            "NAME=\"Nobara Linux\"\nID=nobara\nID_LIKE=\"rhel centos fedora\"\nPRETTY_NAME=\"Nobara Linux 42 (KDE Plasma)\"\n",
+            Family::Fedora,
+        ),
         ("Debian", "PRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\nNAME=\"Debian GNU/Linux\"\nID=debian\n", Family::Debian),
         ("Ubuntu", "PRETTY_NAME=\"Ubuntu 24.04.3 LTS\"\nNAME=\"Ubuntu\"\nID=ubuntu\nID_LIKE=debian\n", Family::Debian),
-        ("Mint", "NAME=\"Linux Mint\"\nID=linuxmint\nID_LIKE=\"ubuntu debian\"\nPRETTY_NAME=\"Linux Mint 22.2\"\n", Family::Debian),
-        ("openSUSE", "NAME=\"openSUSE Tumbleweed\"\nID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\"\nPRETTY_NAME=\"openSUSE Tumbleweed\"\n", Family::Unknown),
-        ("NixOS", "ANSI_COLOR=\"0;38;2;126;186;228\"\nID=nixos\nNAME=NixOS\nPRETTY_NAME=\"NixOS 25.05 (Warbler)\"\n", Family::NixOS),
+        (
+            "Mint",
+            "NAME=\"Linux Mint\"\nID=linuxmint\nID_LIKE=\"ubuntu debian\"\nPRETTY_NAME=\"Linux Mint 22.2\"\n",
+            Family::Debian,
+        ),
+        (
+            "openSUSE",
+            "NAME=\"openSUSE Tumbleweed\"\nID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\"\nPRETTY_NAME=\"openSUSE Tumbleweed\"\n",
+            Family::Unknown,
+        ),
+        (
+            "NixOS",
+            "ANSI_COLOR=\"0;38;2;126;186;228\"\nID=nixos\nNAME=NixOS\nPRETTY_NAME=\"NixOS 25.05 (Warbler)\"\n",
+            Family::NixOS,
+        ),
         ("Alpine", "NAME=\"Alpine Linux\"\nID=alpine\nVERSION_ID=3.22.1\nPRETTY_NAME=\"Alpine Linux v3.22\"\n", Family::Unknown),
     ];
 

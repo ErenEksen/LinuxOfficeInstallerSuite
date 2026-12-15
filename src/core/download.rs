@@ -107,7 +107,7 @@ pub fn download(
     cancel: &Cancel,
 ) -> Result<(), DownloadError> {
     if dest.exists() {
-        if check_file(dest, expected).is_ok() {
+        if !expected.is_empty() && check_file(dest, expected).is_ok() {
             let len = dest.metadata()?.len();
             progress(len, Some(len));
             return Ok(());
@@ -120,6 +120,10 @@ pub fn download(
     }
     let part = part_path(dest);
 
+    // A partial response without a pinned digest has no trustworthy resume point.
+    if expected.is_empty() {
+        let _ = std::fs::remove_file(&part);
+    }
     // One retry from scratch if a resumed .part turns out to be bad.
     for attempt in 0..2 {
         fetch_to_part(client, url, &part, progress, cancel)?;
@@ -169,26 +173,34 @@ fn fetch_to_part(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.trim_start().to_ascii_lowercase().starts_with("text/html"));
     if is_html && status.is_success() {
+        if status == StatusCode::PARTIAL_CONTENT && have > 0 {
+            std::fs::remove_file(part)?;
+        }
         return Err(DownloadError::WebPage { url: url.into() });
     }
 
     let (mut file, mut done, total) = match status {
         StatusCode::PARTIAL_CONTENT if have > 0 => {
-            let total = resp
-                .headers()
-                .get(CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.rsplit('/').next())
-                .and_then(|t| t.parse::<u64>().ok())
-                .or_else(|| resp.content_length().map(|l| l + have));
-            (OpenOptions::new().append(true).open(part)?, have, total)
+            let total = match resume_size(&resp, have) {
+                Ok(total) => total,
+                Err(e) => {
+                    // Retrying the same Range can repeat the invalid response forever.
+                    std::fs::remove_file(part)?;
+                    return Err(e.into());
+                }
+            };
+            (OpenOptions::new().append(true).open(part)?, have, Some(total))
         }
         // The .part already holds the whole file.
         StatusCode::RANGE_NOT_SATISFIABLE if have > 0 => {
+            if resp.headers().get(CONTENT_RANGE).and_then(|v| v.to_str().ok()) != Some(format!("bytes */{have}").as_str()) {
+                let _ = std::fs::remove_file(part);
+                return Err(io::Error::other("invalid resume length").into());
+            }
             progress(have, Some(have));
             return Ok(());
         }
-        s if s.is_success() => (File::create(part)?, 0, resp.content_length()),
+        StatusCode::OK => (File::create(part)?, 0, resp.content_length()),
         s => return Err(DownloadError::Status { url: url.into(), status: s }),
     };
 
@@ -212,7 +224,7 @@ fn fetch_to_part(
     }
     file.flush()?;
     if let Some(t) = total
-        && done < t
+        && done != t
     {
         return Err(DownloadError::Io(io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -240,9 +252,7 @@ pub fn head(client: &Client, url: &str) -> Result<Option<RemoteFile>, DownloadEr
                 .get(reqwest::header::CONTENT_LENGTH)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.parse::<u64>().ok())
-                .ok_or_else(|| {
-                    DownloadError::Io(io::Error::other(format!("{url} did not report its size")))
-                })?;
+                .ok_or_else(|| DownloadError::Io(io::Error::other(format!("{url} did not report its size"))))?;
             let etag = resp.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_string);
             Ok(Some(RemoteFile { size, etag }))
         }
@@ -272,15 +282,64 @@ fn chunks_path(dest: &Path) -> PathBuf {
     dest.with_file_name(name)
 }
 
-/// Finished chunk indices recorded in `<dest>.part.chunks`, if it belongs to the same remote
-/// file (first line `<size> <etag>`).
-fn read_done_chunks(state: &Path, header: &str) -> Option<std::collections::HashSet<u64>> {
-    let text = std::fs::read_to_string(state).ok()?;
-    let mut lines = text.lines();
-    if lines.next()? != header {
-        return None;
+fn resume_size(resp: &reqwest::blocking::Response, have: u64) -> io::Result<u64> {
+    let total = resp
+        .headers()
+        .get(CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split_once('/'))
+        .and_then(|(_, n)| n.parse::<u64>().ok())
+        .filter(|&n| n > have)
+        .ok_or_else(|| io::Error::other("invalid resume Content-Range"))?;
+    validate_range(resp, have, total, total)?;
+    Ok(total)
+}
+
+fn validate_range(resp: &reqwest::blocking::Response, start: u64, end: u64, size: u64) -> io::Result<()> {
+    let want = format!("bytes {start}-{}/{size}", end - 1);
+    let mut ranges = resp.headers().get_all(CONTENT_RANGE).iter();
+    if ranges.next().and_then(|v| v.to_str().ok()) != Some(&want)
+        || ranges.next().is_some()
+        || resp.content_length().is_some_and(|n| n != end - start)
+    {
+        return Err(io::Error::other(format!("invalid Content-Range, expected {want}")));
     }
-    Some(lines.filter_map(|l| l.trim().parse().ok()).collect())
+    Ok(())
+}
+
+/// The same journal becomes the cache manifest after publication. Only reuse chunks
+/// after checking the bytes on disk against their original SHA-256.
+fn verified_chunks(path: &Path, state: &Path, header: &str, chunk: u64, size: u64) -> std::collections::HashSet<u64> {
+    use std::io::{Seek, SeekFrom};
+    let mut done = std::collections::HashSet::new();
+    let Ok(text) = std::fs::read_to_string(state) else { return done };
+    let mut lines = text.lines();
+    if lines.next() != Some(header) || !path.metadata().is_ok_and(|m| m.len() == size) {
+        return done;
+    }
+    let Ok(mut f) = File::open(path) else { return done };
+    let mut buf = vec![0; 65536];
+    for line in lines {
+        let Some((i, digest)) = line.split_once(' ') else { continue };
+        let Ok(i) = i.parse::<u64>() else { continue };
+        if i >= size.div_ceil(chunk) || f.seek(SeekFrom::Start(i * chunk)).is_err() {
+            continue;
+        }
+        let mut left = chunk.min(size - i * chunk);
+        let mut hash = Sha256::new();
+        while left > 0 {
+            let n = left.min(buf.len() as u64) as usize;
+            if f.read_exact(&mut buf[..n]).is_err() {
+                break;
+            }
+            hash.update(&buf[..n]);
+            left -= n as u64;
+        }
+        if left == 0 && hex::encode(hash.finalize()) == digest {
+            done.insert(i);
+        }
+    }
+    done
 }
 
 /// Download a file of known `remote.size` over several parallel `Range` connections.
@@ -288,7 +347,7 @@ fn read_done_chunks(state: &Path, header: &str) -> Option<std::collections::Hash
 /// Chunks are written in place into `<dest>.part`; each finished chunk is recorded in
 /// `<dest>.part.chunks`, so an interrupted or cancelled download resumes with only the
 /// missing chunks. A failed chunk is retried `opts.attempts` times. `<dest>` appears only
-/// once every byte is there. If `dest` already has the right size it is a cache hit.
+/// once every byte is there. Without a strong validator use one fresh response.
 pub fn download_ranged(
     client: &Client,
     url: &str,
@@ -304,29 +363,31 @@ pub fn download_ranged(
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     let size = remote.size;
-    if dest.metadata().is_ok_and(|m| m.len() == size) {
-        progress(size, Some(size));
-        return Ok(());
+    if size == 0 {
+        return Err(io::Error::other("empty Office payload").into());
     }
-    let _ = std::fs::remove_file(dest);
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let part = part_path(dest);
     let state = chunks_path(dest);
-    let header = format!("{size} {}", remote.etag.as_deref().unwrap_or("-"));
-    let chunk = opts.chunk.max(1);
+    let manifest = dest.with_added_extension("sha256");
+    let tag = remote.etag.as_deref().filter(|v| v.len() >= 2 && v.starts_with('"') && v.ends_with('"'));
+    let chunk = if tag.is_some() { opts.chunk.max(1) } else { size };
+    let header = format!("{size} {chunk} {} {url}", tag.unwrap_or("-"));
     let count = size.div_ceil(chunk);
     let span = |i: u64| (i * chunk, ((i + 1) * chunk).min(size));
-
-    let done_chunks = match read_done_chunks(&state, &header) {
-        Some(d) if part.metadata().is_ok_and(|m| m.len() == size) => d,
-        _ => {
-            let _ = std::fs::remove_file(&part);
-            std::fs::write(&state, format!("{header}\n"))?;
-            Default::default()
-        }
-    };
+    if tag.is_some() && verified_chunks(dest, &manifest, &header, chunk, size).len() as u64 == count {
+        progress(size, Some(size));
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(&manifest);
+    let _ = std::fs::remove_file(dest);
+    let done_chunks = if tag.is_some() { verified_chunks(&part, &state, &header, chunk, size) } else { Default::default() };
+    if done_chunks.is_empty() {
+        let _ = std::fs::remove_file(&part);
+        std::fs::write(&state, format!("{header}\n"))?;
+    }
     let file = OpenOptions::new().create(true).write(true).truncate(false).open(&part)?;
     file.set_len(size)?;
     let pending: VecDeque<u64> = (0..count).filter(|i| !done_chunks.contains(i)).collect();
@@ -341,15 +402,32 @@ pub fn download_ranged(
 
     let fetch_chunk = |i: u64| -> Result<(), DownloadError> {
         let (start, end) = span(i);
-        let resp = client
-            .get(url)
-            .header(RANGE, format!("bytes={start}-{}", end - 1))
-            .send()
-            .map_err(|source| DownloadError::Http { url: url.into(), source })?;
-        if resp.status() != StatusCode::PARTIAL_CONTENT {
+        let mut req = client.get(url).header(reqwest::header::ACCEPT_ENCODING, "identity");
+        if let Some(tag) = tag {
+            req = req.header(reqwest::header::IF_MATCH, tag);
+        }
+        if count > 1 {
+            req = req.header(RANGE, format!("bytes={start}-{}", end - 1));
+        }
+        let mut resp = req.send().map_err(|source| DownloadError::Http { url: url.into(), source })?;
+        let expected = if count > 1 { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK };
+        if resp.status() != expected {
             return Err(DownloadError::Status { url: url.into(), status: resp.status() });
         }
-        let mut resp = resp;
+        if count > 1 {
+            validate_range(&resp, start, end, size)?;
+        }
+        if let Some(expected) = &remote.etag
+            && resp.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()) != Some(expected)
+        {
+            return Err(io::Error::other("Office CDN ETag changed or is missing").into());
+        }
+        if resp.content_length().is_some_and(|n| n != end - start)
+            || resp.headers().get(reqwest::header::CONTENT_TYPE).is_some_and(|v| v.as_bytes().starts_with(b"text/html"))
+        {
+            return Err(io::Error::other("unexpected Office CDN response").into());
+        }
+        let mut hash = Sha256::new();
         let mut pos = start;
         let mut buf = vec![0u8; 1 << 16];
         let result = loop {
@@ -358,7 +436,14 @@ pub fn download_ranged(
             }
             let want = ((end - pos) as usize).min(buf.len());
             if want == 0 {
-                break Ok(());
+                break match resp.read(&mut buf[..1]) {
+                    Ok(0) => {
+                        let mut f = state_file.lock().unwrap();
+                        writeln!(f, "{i} {}", hex::encode(hash.finalize())).map_err(DownloadError::Io)
+                    }
+                    Ok(_) => Err(io::Error::other("excess bytes in Office payload").into()),
+                    Err(e) => Err(e.into()),
+                };
             }
             match resp.read(&mut buf[..want]) {
                 Ok(0) => {
@@ -371,6 +456,7 @@ pub fn download_ranged(
                     if let Err(e) = file.write_all_at(&buf[..n], pos) {
                         break Err(e.into());
                     }
+                    hash.update(&buf[..n]);
                     pos += n as u64;
                     done.fetch_add(n as u64, Ordering::Relaxed);
                 }
@@ -399,11 +485,7 @@ pub fn download_ranged(
                     loop {
                         attempt += 1;
                         match fetch_chunk(i) {
-                            Ok(()) => {
-                                let mut f = state_file.lock().unwrap();
-                                let _ = writeln!(f, "{i}");
-                                break;
-                            }
+                            Ok(()) => break,
                             Err(DownloadError::Cancelled) => return,
                             Err(e) if attempt >= opts.attempts => {
                                 failed.store(true, Ordering::SeqCst);
@@ -440,12 +522,12 @@ pub fn download_ranged(
     if cancel.is_cancelled() {
         return Err(DownloadError::Cancelled);
     }
-    let finished = read_done_chunks(&state, &header).unwrap_or_default();
+    let finished = verified_chunks(&part, &state, &header, chunk, size);
     if (0..count).any(|i| !finished.contains(&i)) {
         return Err(DownloadError::Io(io::Error::other(format!("download of {url} is incomplete"))));
     }
     std::fs::rename(&part, dest)?;
-    let _ = std::fs::remove_file(&state);
+    std::fs::rename(&state, manifest)?;
     progress(size, Some(size));
     Ok(())
 }
@@ -623,9 +705,7 @@ pub mod testserver {
         };
         let len = route.body.len();
         let (status, body, mut headers) = match range {
-            Some((s, _)) if route.status == 200 && s >= len => {
-                (416, Vec::new(), vec![format!("Content-Range: bytes */{len}")])
-            }
+            Some((s, _)) if route.status == 200 && s >= len => (416, Vec::new(), vec![format!("Content-Range: bytes */{len}")]),
             Some((s, e)) if route.status == 200 => {
                 let e = e.map(|e| e.min(len - 1)).unwrap_or(len - 1);
                 (206, route.body[s..=e].to_vec(), vec![format!("Content-Range: bytes {s}-{e}/{len}")])
@@ -693,8 +773,7 @@ mod tests {
 
         // Second call is a cache hit: no new request.
         let before = srv.requests.lock().unwrap().len();
-        download(&http_client(), &url, &dest, &[Checksum::Sha256(sha(&data))], &mut |_, _| {}, &Cancel::new())
-            .unwrap();
+        download(&http_client(), &url, &dest, &[Checksum::Sha256(sha(&data))], &mut |_, _| {}, &Cancel::new()).unwrap();
         assert_eq!(srv.requests.lock().unwrap().len(), before);
     }
 
@@ -722,20 +801,39 @@ mod tests {
     }
 
     #[test]
+    fn invalid_resume_response_discards_the_part_and_next_request_starts_fresh() {
+        let srv = Server::start();
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("file");
+        let client = http_client();
+        let checks = [Checksum::Sha256(sha(b"0123456789"))];
+        for range in ["bytes 5-9/*", "bytes 4-9/10", "bytes 5-8/10", "bytes 5-9/11"] {
+            std::fs::write(part_path(&dest), b"01234").unwrap();
+            let mut route = Route::ok("56789");
+            route.status = 206;
+            route.extra_headers.push(("Content-Range".into(), range.into()));
+            let url = srv.route("/file", route);
+            let get = || download(&client, &url, &dest, &checks, &mut |_, _| {}, &Cancel::new());
+            assert!(get().is_err(), "{range}");
+            assert!(!part_path(&dest).exists() && !dest.exists());
+            assert!(srv.requests.lock().unwrap().last().unwrap().to_ascii_lowercase().contains("range: bytes=5-"));
+
+            srv.route("/file", Route::ok("0123456789"));
+            get().unwrap();
+            assert!(!srv.requests.lock().unwrap().last().unwrap().to_ascii_lowercase().contains("range:"));
+            assert_eq!(std::fs::read(&dest).unwrap(), b"0123456789");
+            std::fs::remove_file(&dest).unwrap();
+        }
+    }
+
+    #[test]
     fn mismatch_deletes_the_file() {
         let srv = Server::start();
         let url = srv.route("/m.bin", Route::ok(body()));
         let tmp = tempfile::tempdir().unwrap();
         let dest = tmp.path().join("m.bin");
-        let err = download(
-            &http_client(),
-            &url,
-            &dest,
-            &[Checksum::Sha256("00".repeat(32))],
-            &mut |_, _| {},
-            &Cancel::new(),
-        )
-        .unwrap_err();
+        let err = download(&http_client(), &url, &dest, &[Checksum::Sha256("00".repeat(32))], &mut |_, _| {}, &Cancel::new())
+            .unwrap_err();
         match err {
             DownloadError::Mismatch { file, .. } => assert_eq!(file, "m.bin"),
             e => panic!("unexpected {e:?}"),
@@ -788,6 +886,12 @@ mod tests {
         assert!(part_path(&dest).exists(), "partial data kept for resume");
     }
 
+    fn tagged(bytes: Vec<u8>) -> Route {
+        let mut r = Route::ok(bytes);
+        r.extra_headers.push(("ETag".into(), "\"e1\"".into()));
+        r
+    }
+
     fn ranged_opts() -> RangedOpts {
         RangedOpts { connections: 4, chunk: 32_768, attempts: 2, retry_delay: Duration::from_millis(10) }
     }
@@ -807,13 +911,12 @@ mod tests {
     fn ranged_download_uses_parallel_ranges() {
         let srv = Server::start();
         let data = body();
-        let url = srv.route("/big.bin", Route::ok(data.clone()));
+        let url = srv.route("/big.bin", tagged(data.clone()));
         let tmp = tempfile::tempdir().unwrap();
         let dest = tmp.path().join("big.bin");
-        let remote = RemoteFile { size: data.len() as u64, etag: None };
+        let remote = RemoteFile { size: data.len() as u64, etag: Some("\"e1\"".into()) };
         let mut last = 0;
-        download_ranged(&http_client(), &url, &dest, &remote, ranged_opts(), &mut |d, _| last = d, &Cancel::new())
-            .unwrap();
+        download_ranged(&http_client(), &url, &dest, &remote, ranged_opts(), &mut |d, _| last = d, &Cancel::new()).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), data);
         assert_eq!(last, data.len() as u64);
         assert!(!part_path(&dest).exists() && !chunks_path(&dest).exists());
@@ -832,22 +935,28 @@ mod tests {
         let data = body();
         let tmp = tempfile::tempdir().unwrap();
         let dest = tmp.path().join("res.bin");
-        let remote = RemoteFile { size: data.len() as u64, etag: Some("e1".into()) };
+        let remote = RemoteFile { size: data.len() as u64, etag: Some("\"e1\"".into()) };
 
         // Every response drops after 40 000 bytes: chunks of 32 768 succeed, the short last
         // chunk too, but a chunk size above the cut always fails.
-        let mut route = Route::ok(data.clone());
+        let mut route = tagged(data.clone());
         route.cut_after = Some(40_000);
         let url = srv.route("/res.bin", route);
         let opts = RangedOpts { connections: 5, chunk: 65_536, ..ranged_opts() };
         let err = download_ranged(&http_client(), &url, &dest, &remote, opts, &mut |_, _| {}, &Cancel::new()).unwrap_err();
         assert!(matches!(err, DownloadError::Io(_) | DownloadError::Http { .. }), "{err:?}");
         assert!(!dest.exists());
-        let kept = read_done_chunks(&chunks_path(&dest), "300000 e1").unwrap();
+        let kept = verified_chunks(
+            &part_path(&dest),
+            &chunks_path(&dest),
+            &format!("300000 65536 \"e1\" {url}"),
+            opts.chunk,
+            remote.size,
+        );
         // Chunk 4 (the short last one) is the only one that can finish; it usually does.
         assert!(kept.iter().all(|i| *i == 4), "{kept:?}");
 
-        srv.route("/res.bin", Route::ok(data.clone()));
+        srv.route("/res.bin", tagged(data.clone()));
         let before = srv.requests.lock().unwrap().len();
         download_ranged(&http_client(), &url, &dest, &remote, opts, &mut |_, _| {}, &Cancel::new()).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), data);
@@ -862,13 +971,13 @@ mod tests {
     fn ranged_download_restarts_when_the_remote_file_changed() {
         let srv = Server::start();
         let data = body();
-        let url = srv.route("/chg.bin", Route::ok(data.clone()));
+        let url = srv.route("/chg.bin", tagged(data.clone()));
         let tmp = tempfile::tempdir().unwrap();
         let dest = tmp.path().join("chg.bin");
         // A leftover state for another ETag must be ignored.
         std::fs::write(part_path(&dest), vec![0u8; data.len()]).unwrap();
         std::fs::write(chunks_path(&dest), "300000 old\n0\n1\n2\n").unwrap();
-        let remote = RemoteFile { size: data.len() as u64, etag: Some("new".into()) };
+        let remote = RemoteFile { size: data.len() as u64, etag: Some("\"e1\"".into()) };
         download_ranged(&http_client(), &url, &dest, &remote, ranged_opts(), &mut |_, _| {}, &Cancel::new()).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), data);
     }
@@ -879,13 +988,13 @@ mod tests {
         let data = body();
         // Each response sends a little, then stalls: the download is still running when the
         // progress callback cancels it.
-        let mut route = Route::ok(data.clone());
+        let mut route = tagged(data.clone());
         route.cut_after = Some(10_000);
         route.stall = Some(Duration::from_secs(2));
         let url = srv.route("/cr.bin", route);
         let tmp = tempfile::tempdir().unwrap();
         let dest = tmp.path().join("cr.bin");
-        let remote = RemoteFile { size: data.len() as u64, etag: None };
+        let remote = RemoteFile { size: data.len() as u64, etag: Some("\"e1\"".into()) };
         let cancel = Cancel::new();
         let c2 = cancel.clone();
         let err = download_ranged(
@@ -905,6 +1014,58 @@ mod tests {
         assert!(matches!(err, DownloadError::Cancelled), "{err:?}");
         assert!(!dest.exists());
         assert!(part_path(&dest).exists() && chunks_path(&dest).exists());
+    }
+
+    #[test]
+    fn rejects_bad_ranges_changed_validators_and_same_size_corruption() {
+        let srv = Server::start();
+        let data = body();
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("test.dat");
+        let url = srv.route("/test", tagged(data.clone()));
+        let client = http_client();
+        let remote = head(&client, &url).unwrap().unwrap();
+        let get = || {
+            download_ranged(
+                &client,
+                &url,
+                &dest,
+                &remote,
+                RangedOpts { attempts: 1, ..ranged_opts() },
+                &mut |_, _| {},
+                &Cancel::new(),
+            )
+        };
+        get().unwrap();
+        std::fs::write(&dest, vec![0; data.len()]).unwrap();
+        get().unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), data);
+        std::fs::remove_file(&dest).unwrap();
+        let mut wrong = tagged(data.clone());
+        wrong.status = 206;
+        wrong.extra_headers.push(("Content-Range".into(), "bytes 1-32768/300000".into()));
+        srv.route("/test", wrong);
+        assert!(get().is_err());
+        let mut changed = tagged(data);
+        changed.extra_headers[0].1 = "\"e2\"".into();
+        srv.route("/test", changed);
+        assert!(get().is_err());
+        assert!(!dest.exists());
+        assert!(srv.requests.lock().unwrap().iter().any(|r| r.to_ascii_lowercase().contains("if-match: \"e1\"")));
+    }
+
+    #[test]
+    fn unvalidated_files_never_resume_or_hit_cache_by_size() {
+        let srv = Server::start();
+        let url = srv.route("/file", Route::ok("first"));
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("file");
+        let remote = RemoteFile { size: 5, etag: None };
+        for data in ["first", "other"] {
+            srv.route("/file", Route::ok(data));
+            download_ranged(&http_client(), &url, &dest, &remote, ranged_opts(), &mut |_, _| {}, &Cancel::new()).unwrap();
+            assert_eq!(std::fs::read_to_string(&dest).unwrap(), data);
+        }
     }
 
     #[test]
@@ -931,8 +1092,8 @@ mod tests {
         let url = srv.route("/font.exe", route);
         let tmp = tempfile::tempdir().unwrap();
         let dest = tmp.path().join("font.exe");
-        let err = download(&http_client(), &url, &dest, &[Checksum::Md5("00".repeat(16))], &mut |_, _| {}, &Cancel::new())
-            .unwrap_err();
+        let err =
+            download(&http_client(), &url, &dest, &[Checksum::Md5("00".repeat(16))], &mut |_, _| {}, &Cancel::new()).unwrap_err();
         assert!(matches!(err, DownloadError::WebPage { .. }), "{err:?}");
         assert!(!dest.exists() && !part_path(&dest).exists());
     }

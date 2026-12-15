@@ -26,22 +26,28 @@ export component AppsPage inherits Rectangle {
                         text: "Stop all Office apps";
                         icon: "stop";
                         y: (parent.height - self.height) / 2;
-                        enabled: !AppState.installing && AppState.office-apps.length > 0;
+                        enabled: !AppState.busy && AppState.office-apps.length > 0;
                         clicked => { AppState.dialog = "stop-office-apps"; }
                     }
                     Button {
                         text: "Uninstall Office";
                         icon: "trash";
                         y: (parent.height - self.height) / 2;
-                        enabled: !AppState.installing && (AppState.office-installed || AppState.office-apps.length > 0);
+                        enabled: !AppState.busy && (AppState.office-installed || AppState.office-apps.length > 0);
                         clicked => { AppState.dialog-check = true; AppState.dialog = "uninstall-office"; }
                     }
                 }
             }
-            if AppState.office-needs-repair && !AppState.installing: InfoBar {
+            if AppState.office-needs-repair && !AppState.busy: InfoBar {
                 severity: Severity.caution;
                 title: "Office needs an update";
-                message: "This installation is missing parts that Microsoft account sign-in needs (Wine Gecko, the HTML engine, WebView2 and the sign-in helper). Applying them closes running Office apps and downloads about 320 MB. Office is not reinstalled.";
+                message: "Close Office to update the launcher, retry missing components and check graphics support. Your Office installation is kept.";
+                Button { text: "Apply fixes"; clicked => { AppState.repair-office(); } }
+            }
+            if AppState.graphics-fallback && AppState.office-installed && !AppState.office-needs-repair && !AppState.busy: InfoBar {
+                severity: Severity.info;
+                title: "Office is using WineD3D";
+                message: "No compatible Vulkan graphics device was detected during setup. After updating your driver, close Office and apply fixes to check again.";
                 Button { text: "Apply fixes"; clicked => { AppState.repair-office(); } }
             }
             if AppState.apps-message != "": InfoBar { severity: Severity.info; message: AppState.apps-message; }
@@ -56,8 +62,8 @@ export component AppsPage inherits Rectangle {
                 icon: "document";
                 title: app.name;
                 subtitle: app.exe;
-                action-text: "Launch";
-                menu: [{ text: "Recreate launcher", icon: "refresh", enabled: true, note: "" }];
+                action-text: AppState.busy ? "" : "Launch";
+                menu: [{ text: "Recreate launcher", icon: "refresh", enabled: !AppState.busy, note: "" }];
                 action => { AppState.launch-app(app.id); }
                 menu-selected(i) => { AppState.recreate-launcher(app.id); }
             }

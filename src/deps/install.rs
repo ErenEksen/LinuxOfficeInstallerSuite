@@ -67,11 +67,7 @@ pub fn install_command(family: Family, packages: &[&str]) -> Option<Vec<String>>
         // UNTESTED
         Family::Fedora => ["dnf", "install", "-y"].iter().map(|s| s.to_string()).chain(pkgs).collect(),
         // UNTESTED. One elevated command, so the index refresh goes through `sh -c`.
-        Family::Debian => vec![
-            "sh".into(),
-            "-c".into(),
-            format!("apt-get update && apt-get install -y {}", packages.join(" ")),
-        ],
+        Family::Debian => vec!["sh".into(), "-c".into(), format!("apt-get update && apt-get install -y {}", packages.join(" "))],
         Family::NixOS | Family::Unknown => return None,
     };
     Some(cmd)
@@ -93,7 +89,9 @@ pub fn elevation() -> Option<Vec<String>> {
 pub fn copyable_command(cmd: &[String]) -> String {
     let quoted: Vec<String> = cmd
         .iter()
-        .map(|a| if a.contains(char::is_whitespace) || a.contains('&') { format!("'{}'", a.replace('\'', "'\\''")) } else { a.clone() })
+        .map(|a| {
+            if a.contains(char::is_whitespace) || a.contains('&') { format!("'{}'", a.replace('\'', "'\\''")) } else { a.clone() }
+        })
         .collect();
     format!("sudo {}", quoted.join(" "))
 }

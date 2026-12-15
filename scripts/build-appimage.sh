@@ -38,7 +38,7 @@ cargo build --release --locked
 rm -rf "$APPDIR"
 mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/applications" "$APPDIR/usr/share/icons" "$TOOLS"
 install -m 755 "target/release/$BIN" "$APPDIR/usr/bin/$BIN"
-cp -r assets/icons/hicolor "$APPDIR/usr/share/icons/"
+cp -R assets/icons/hicolor "$APPDIR/usr/share/icons/"
 cp "assets/icons/hicolor/256x256/apps/$BIN.png" "$APPDIR/$BIN.png"
 ln -s "usr/bin/$BIN" "$APPDIR/AppRun"
 

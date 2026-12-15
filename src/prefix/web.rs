@@ -5,8 +5,7 @@
 //! `mshtml` disabled (no Gecko prompt during `wineboot`), so Gecko is installed here and
 //! `mshtml` registered afterwards; without both the window opens blank and closes.
 //! The Edge WebView2 Runtime is installed too, for Office features that embed it
-//! (add-ins); Chromium's sandbox does not work under Wine, so the launch wrapper sets
-//! `--no-sandbox` for it.
+//! (add-ins); the launcher scopes the optional sandbox exception to Office processes.
 
 use std::path::Path;
 

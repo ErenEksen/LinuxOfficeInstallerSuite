@@ -25,10 +25,17 @@ pub struct PrefixCtx<'a> {
     pub client: &'a Client,
     pub log: &'a OpLog,
     pub cancel: &'a Cancel,
+    pub warnings: &'a mut Vec<String>,
     pub report: &'a mut dyn FnMut(Report),
 }
 
 impl PrefixCtx<'_> {
+    fn warn(&mut self, message: &str) {
+        self.log.line(message);
+        (self.report)(Report::Line(message.into()));
+        self.warnings.push(message.into());
+    }
+
     fn exec(&mut self, cmd: &crate::core::proc::Cmd) -> Result<(), StepError> {
         let report = &mut *self.report;
         self.wine.exec(cmd, Some(self.log), &mut |_: Stream, l: &str| report(Report::Line(l.to_string())), self.cancel)?;
@@ -84,7 +91,7 @@ fn menubuilder_off() -> Vec<(String, String, RegData)> {
 /// overrides, graphics, the web components for Office's sign-in window, win10, then the
 /// WebView2 Runtime.
 /// Steps added later run on their own in prefixes set up before them.
-pub fn setup_steps<'a>() -> Vec<Step<PrefixCtx<'a>>> {
+pub fn setup_steps<'a>(vulkan: bool) -> Vec<Step<PrefixCtx<'a>>> {
     let mut v: Vec<Step<PrefixCtx<'a>>> = Vec::new();
     v.push(Step::new("create", "Create the Wine prefix", |c: &mut PrefixCtx| {
         std::fs::create_dir_all(&c.wine.prefix)?;
@@ -121,18 +128,24 @@ pub fn setup_steps<'a>() -> Vec<Step<PrefixCtx<'a>>> {
     v.push(Step::new("overrides", "Set DLL overrides", |c: &mut PrefixCtx| {
         let entries: Vec<_> = redist::OVERRIDES
             .iter()
-            .map(|(dll, mode)| (r"HKEY_CURRENT_USER\Software\Wine\DllOverrides".to_string(), (*dll).to_string(), RegData::Sz((*mode).into())))
+            .map(|(dll, mode)| {
+                (r"HKEY_CURRENT_USER\Software\Wine\DllOverrides".to_string(), (*dll).to_string(), RegData::Sz((*mode).into()))
+            })
             .collect();
         c.import(&entries)
     }));
-    v.push(Step::new("dxvk", "Install DXVK", |c: &mut PrefixCtx| {
+    let (id, title) = if vulkan { ("dxvk", "Install DXVK") } else { ("wined3d", "Use WineD3D (no Vulkan graphics device)") };
+    v.push(Step::new(id, title, move |c: &mut PrefixCtx| {
+        if !vulkan {
+            return c.import(&graphics::dxvk_overrides(false));
+        }
         let archive = c.fetch(&graphics::DXVK, "dxvk")?;
         let files = graphics::install_dxvk(&archive, &c.wine)?;
         c.log.line(&format!("installed DXVK: {}", files.join(", ")));
-        c.import(&graphics::dxvk_overrides())
+        c.import(&graphics::dxvk_overrides(true))
     }));
     v.push(Step::new("graphics", "Apply graphics settings", |c: &mut PrefixCtx| {
-        c.import(&graphics::settings())?;
+        c.import(&graphics::settings(c.wine.runtime.graphics))?;
         // Exit code 1 = value absent, which is the goal.
         let del = c.wine.reg_delete(graphics::DIRECT2D_KEY, Some("max_version_factory"));
         let report = &mut *c.report;
@@ -176,26 +189,61 @@ pub fn setup_steps<'a>() -> Vec<Step<PrefixCtx<'a>>> {
 /// Run (or resume) prefix setup. `on_step` gets step events with titles resolved.
 pub fn run_setup(ctx: &mut PrefixCtx, on_step: &mut dyn FnMut(StepEvent, &str)) -> Result<(), StepError> {
     ctx.paths.ensure_layout()?;
-    let steps = setup_steps();
+    let vulkan = graphics::vulkan_available()?;
+    let steps = setup_steps(vulkan);
+    let mut state = steps::State::load(&ctx.paths.prefix_state());
+    let obsolete = if vulkan { "wined3d" } else { "dxvk" };
+    let missing_webview = state.is_done("webview2") && !web::webview2_installed(&ctx.wine);
+    if state.is_done(obsolete) || missing_webview {
+        state.done.retain(|d| d != obsolete && !(missing_webview && d == "webview2"));
+        state.save(&ctx.paths.prefix_state())?;
+    }
+    if !vulkan {
+        ctx.warn("No Vulkan 1.3 graphics device was found. Using WineD3D. Apply fixes after installing a compatible driver.");
+    }
+    run_steps(ctx, &steps, on_step)
+}
+
+fn run_steps<'a>(
+    ctx: &mut PrefixCtx<'a>,
+    steps: &[Step<PrefixCtx<'a>>],
+    on_step: &mut dyn FnMut(StepEvent, &str),
+) -> Result<(), StepError> {
     let titles: Vec<String> = steps.iter().map(|s| s.title.clone()).collect();
     let runner = Runner::new(ctx.paths.prefix_state());
     let log = ctx.log.clone();
-    runner.run(&steps, ctx, &mut |e| {
+    let mut failed = None;
+    let result = runner.run(steps, ctx, &mut |e| {
+        if let StepEvent::Failed(i, _) = &e {
+            failed = Some(steps[*i].id);
+        }
         let i = match &e {
             StepEvent::Skipped(i) | StepEvent::Started(i) | StepEvent::Done(i) | StepEvent::Failed(i, _) => *i,
         };
         log.line(&format!("step {:?}: {}", e, titles[i]));
         on_step(e, &titles[i]);
-    })
+    });
+    match (failed, result) {
+        // Leave the step unfinished for an explicit retry. Cancellation always propagates.
+        (Some("webview2"), Err(StepError::Failed(message))) if !ctx.cancel.is_cancelled() => {
+            ctx.warn(&format!(
+                "WebView2 installation failed ({message}). Some add-ins may be unavailable. Use Apply fixes to retry."
+            ));
+            Ok(())
+        }
+        (_, result) => result,
+    }
 }
 
 pub fn setup_complete(paths: &Paths) -> bool {
-    Runner::new(paths.prefix_state()).is_complete(&setup_steps())
+    let state = steps::State::load(&paths.prefix_state());
+    Runner::new(paths.prefix_state()).is_complete(&setup_steps(!state.is_done("wined3d")))
 }
 
 /// Reset prefix: stop its processes, delete it and the Office launchers. Runners and the
 /// download cache stay (wine-prefix-setup: Prefix reset).
 pub fn reset(paths: &Paths, runner: Option<&std::path::Path>) -> std::io::Result<()> {
+    let _guard = crate::core::operation::exclusive(paths)?;
     if let Some(r) = runner {
         Wine::new(r, paths.prefix()).kill_all();
     }
@@ -214,14 +262,57 @@ mod tests {
 
     #[test]
     fn step_order_matches_the_recipe() {
-        let ids: Vec<&str> = setup_steps().iter().map(|s| s.id).collect();
+        let fallback = setup_steps(false);
+        assert!(fallback.iter().any(|s| s.id == "wined3d"));
+        assert!(!fallback.iter().any(|s| s.id == "dxvk"));
+        let ids: Vec<&str> = setup_steps(true).iter().map(|s| s.id).collect();
         assert_eq!(
             ids,
             [
-                "create", "win7", "fonts", "win7sp1", "msxml6", "riched20", "msls31", "cmd", "overrides", "dxvk", "graphics", "gecko",
-                "mshtml", "win10", "webview2"
+                "create",
+                "win7",
+                "fonts",
+                "win7sp1",
+                "msxml6",
+                "riched20",
+                "msls31",
+                "cmd",
+                "offreg-x86",
+                "offreg-x64",
+                "overrides",
+                "dxvk",
+                "graphics",
+                "gecko",
+                "mshtml",
+                "win10",
+                "webview2"
             ]
         );
+    }
+
+    #[test]
+    fn webview_failure_warns_and_can_be_retried_but_cancellation_stops_setup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::for_home(tmp.path());
+        let client = crate::core::download::http_client();
+        let log = OpLog::create(&paths.logs(), "test").unwrap();
+        let mut warnings = Vec::new();
+        let mut ctx = PrefixCtx {
+            paths: &paths,
+            wine: Wine::new("/missing", paths.prefix()),
+            client: &client,
+            log: &log,
+            cancel: &Cancel::new(),
+            report: &mut |_| {},
+            warnings: &mut warnings,
+        };
+        let fail = |id| Step::new(id, "mock", |_: &mut PrefixCtx| Err(StepError::msg("unavailable")));
+        run_steps(&mut ctx, &[fail("webview2")], &mut |_, _| {}).unwrap();
+        assert_eq!(ctx.warnings.len(), 1);
+        assert!(!steps::State::load(&paths.prefix_state()).is_done("webview2"));
+        assert!(run_steps(&mut ctx, &[fail("gecko")], &mut |_, _| {}).is_err());
+        let cancelled = Step::new("webview2", "mock", |_: &mut PrefixCtx| Err(StepError::Cancelled));
+        assert!(matches!(run_steps(&mut ctx, &[cancelled], &mut |_, _| {}), Err(StepError::Cancelled)));
     }
 
     #[test]
@@ -264,6 +355,7 @@ mod live {
             log: &log,
             cancel: &cancel,
             report: &mut report,
+            warnings: &mut vec![],
         };
         let t = std::time::Instant::now();
         run_setup(&mut ctx, &mut |e, title| eprintln!("{e:?} {title} [{:?}]", t.elapsed())).unwrap();
@@ -272,13 +364,20 @@ mod live {
     }
 
     #[test]
-    #[ignore]
     fn live_prefix_reset_keeps_runners_and_cache() {
-        let paths = Paths::from_env();
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::for_home(tmp.path());
+        paths.ensure_layout().unwrap();
+        std::fs::create_dir_all(paths.runner("test").join("bin")).unwrap();
+        std::fs::write(paths.runner("test").join("bin/wine"), []).unwrap();
+        std::fs::create_dir_all(paths.cache().join("redist")).unwrap();
+        std::fs::write(paths.cache().join("redist/cached.cab"), []).unwrap();
+        std::fs::write(paths.prefix().join("system.reg"), []).unwrap();
+        std::fs::write(paths.prefix_state(), []).unwrap();
         let cache_before = std::fs::read_dir(paths.cache().join("redist")).unwrap().count();
         let runners_before = crate::runner::active::installed(&paths);
         assert!(paths.prefix().join("system.reg").exists(), "needs a built prefix");
-        reset(&paths, Some(&paths.active_runner_link())).unwrap();
+        reset(&paths, None).unwrap();
         assert!(!paths.prefix().join("system.reg").exists());
         assert!(!paths.prefix_state().exists());
         assert_eq!(crate::runner::active::installed(&paths), runners_before);

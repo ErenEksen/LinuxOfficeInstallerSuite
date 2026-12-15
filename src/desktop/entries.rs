@@ -66,13 +66,7 @@ pub fn render(paths: &Paths, app: App) -> String {
 }
 
 /// Write the icon and desktop entry for `app`, recording both in the ledger.
-pub fn install(
-    paths: &Paths,
-    ledger: &mut Ledger,
-    app: App,
-    exe: Option<&Path>,
-    cancel: &Cancel,
-) -> io::Result<IconSource> {
+pub fn install(paths: &Paths, ledger: &mut Ledger, app: App, exe: Option<&Path>, cancel: &Cancel) -> io::Result<IconSource> {
     let source = icons::install_app_icon(paths, ledger, &icon_name(app), exe, cancel)?;
     let path = entry_path(paths, app);
     ledger.record_file(&path, Category::Office)?;

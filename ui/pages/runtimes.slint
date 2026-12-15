@@ -24,7 +24,7 @@ export component RuntimesPage inherits Rectangle {
                         text: "Install new version";
                         icon: "add";
                         y: (parent.height - self.height) / 2;
-                        enabled: !AppState.runner-busy && !AppState.installing;
+                        enabled: !AppState.busy;
                         clicked => { AppState.dialog = "install-runner"; AppState.load-releases(); }
                     }
                 }
@@ -34,6 +34,16 @@ export component RuntimesPage inherits Rectangle {
                 font-size: Theme.body;
                 color: Theme.text-secondary;
                 wrap: word-wrap;
+            }
+            if AppState.offer-upgrade: InfoBar {
+                severity: Severity.info;
+                title: "Switch to " + AppState.default-runner;
+                message: "Close Office first. Your prefix and previous runner are kept. Select the previous runner to switch back. Requires glibc 2.38 or newer.";
+                Button {
+                    text: "Switch to Soda 39";
+                    enabled: !AppState.busy;
+                    clicked => { AppState.install-release(AppState.default-runner, true); }
+                }
             }
             if AppState.runner-busy: Rectangle {
                 border-radius: Theme.radius-card;
@@ -58,9 +68,9 @@ export component RuntimesPage inherits Rectangle {
                 subtitle: r.subtitle;
                 badge: r.active ? "Active" : "";
                 menu: [
-                    { text: "Set as active", icon: "check", enabled: !r.active && r.supported && !AppState.runner-busy,
+                    { text: "Set as active", icon: "check", enabled: !r.active && r.supported && !AppState.busy,
                       note: r.supported ? "" : "Too old for Office: needs Soda 11.0-32 or later." },
-                    { text: "Remove", icon: "trash", enabled: !r.active && !AppState.runner-busy,
+                    { text: "Remove", icon: "trash", enabled: !r.active && !AppState.busy,
                       note: r.active ? "The active runner cannot be removed." : "" },
                 ];
                 menu-selected(i) => {
@@ -107,8 +117,8 @@ export component ReleaseList inherits VerticalLayout {
                     if !r.installed: Button {
                         text: "Install";
                         y: (parent.height - self.height) / 2;
-                        enabled: r.installable && !AppState.runner-busy;
-                        clicked => { AppState.install-release(r.tag); AppState.dialog = ""; }
+                        enabled: r.installable && !AppState.busy;
+                        clicked => { AppState.install-release(r.tag, false); AppState.dialog = ""; }
                     }
                 }
             }

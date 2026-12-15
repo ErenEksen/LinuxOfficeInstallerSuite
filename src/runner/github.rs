@@ -10,7 +10,7 @@ use crate::core::time::utc_parts;
 
 pub const API_URL: &str = "https://api.github.com/repos/bottlesdevs/wine/releases";
 pub const DOWNLOAD_BASE: &str = "https://github.com/bottlesdevs/wine/releases/download";
-pub const DEFAULT_RUNNER: &str = "soda-11.0-36-experimental";
+pub const DEFAULT_RUNNER: &str = "soda-11.0-39-experimental";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Release {
@@ -84,9 +84,10 @@ pub fn parse_releases(json: &str) -> Result<Vec<Release>, GithubError> {
         .into_iter()
         .filter(|r| !r.draft && r.tag_name.starts_with("soda-"))
         .filter_map(|r| {
-            let archive = r.assets.iter().find(|a| {
-                a.name.ends_with(".tar.xz") && a.name.contains("x86_64") && !a.name.contains("symbols")
-            })?;
+            let archive = r
+                .assets
+                .iter()
+                .find(|a| a.name.ends_with(".tar.xz") && a.name.contains("x86_64") && !a.name.contains("symbols"))?;
             let sums = r.assets.iter().find(|a| a.name == "SHA256SUMS");
             let published_at = r.published_at.clone().unwrap_or_default();
             Some(Release {
@@ -165,12 +166,15 @@ mod tests {
     fn parses_recorded_api_json() {
         let list = parse_releases(FIXTURE).unwrap();
         assert!(list.iter().all(|r| r.tag.starts_with("soda-")), "caffe is filtered out");
-        assert_eq!(list[0].tag, "soda-11.0-36-experimental");
+        assert_eq!(list[0].tag, "soda-11.0-39-experimental");
         assert!(list[0].prerelease);
-        assert_eq!(list[0].date, "2026-10-28");
-        assert_eq!(list[0].archive_name, "soda-11.0-36-experimental-x86_64.tar.xz");
+        assert_eq!(list[0].date, "2026-11-26");
+        assert_eq!(list[0].archive_name, "soda-11.0-39-experimental-x86_64.tar.xz");
         assert!(list[0].sums_url.as_deref().unwrap().ends_with("/SHA256SUMS"));
-        assert_eq!(list[1].tag, "soda-11.0-35-experimental");
+        assert_eq!(list[0].archive_size, 223_205_664);
+        assert_eq!(list[1].tag, "soda-11.0-38-experimental");
+        assert_eq!(list[2].tag, "soda-11.0-37-experimental");
+        assert_eq!(list[3].tag, "soda-11.0-36-experimental");
         assert!(list.windows(2).all(|w| w[0].published_at >= w[1].published_at), "newest first");
         let old = list.iter().find(|r| r.tag == "soda-11.0-25-experimental").unwrap();
         assert!(old.sums_url.is_none());
@@ -184,10 +188,7 @@ mod tests {
         let srv = Server::start();
         let mut r = Route::ok("{\"message\":\"API rate limit exceeded\"}");
         r.status = 403;
-        r.extra_headers = vec![
-            ("x-ratelimit-remaining".into(), "0".into()),
-            ("x-ratelimit-reset".into(), "1792409137".into()),
-        ];
+        r.extra_headers = vec![("x-ratelimit-remaining".into(), "0".into()), ("x-ratelimit-reset".into(), "1792409137".into())];
         srv.route("/releases?per_page=100&page=1", r);
         let url = format!("{}/releases", srv.base);
         match fetch_releases(&http_client(), &url) {
@@ -205,7 +206,7 @@ mod tests {
         srv.route("/releases?per_page=100&page=1", Route::ok(FIXTURE));
         let url = format!("{}/releases", srv.base);
         let list = fetch_releases(&http_client(), &url).unwrap();
-        assert_eq!(list[0].tag, "soda-11.0-36-experimental");
+        assert_eq!(list[0].tag, "soda-11.0-39-experimental");
     }
 
     /// `cargo test -- --ignored live_github` lists real releases.

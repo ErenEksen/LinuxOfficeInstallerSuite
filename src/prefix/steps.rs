@@ -71,6 +71,8 @@ impl<C> Step<C> {
 pub struct State {
     #[serde(default)]
     pub done: Vec<String>,
+    /// The installed product survives removal of the installer's own settings.
+    pub product_id: Option<String>,
 }
 
 impl State {
@@ -105,12 +107,7 @@ impl Runner {
     }
 
     /// Run `steps` in order, skipping finished ones. Stops at the first failure.
-    pub fn run<C>(
-        &self,
-        steps: &[Step<C>],
-        ctx: &mut C,
-        on_event: &mut dyn FnMut(StepEvent),
-    ) -> Result<(), StepError> {
+    pub fn run<C>(&self, steps: &[Step<C>], ctx: &mut C, on_event: &mut dyn FnMut(StepEvent)) -> Result<(), StepError> {
         let mut state = State::load(&self.state_path);
         for (i, step) in steps.iter().enumerate() {
             if state.is_done(step.id) {

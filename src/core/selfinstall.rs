@@ -9,9 +9,9 @@ use super::config::write_atomic;
 use super::ledger::{Category, Ledger};
 use super::paths::{APP_ID, Paths};
 use crate::desktop::entries::{self, exec_quote};
+use crate::desktop::icons::{APP_ICON, install_pngs};
 use crate::desktop::mime;
 use crate::office::detect::App;
-use crate::desktop::icons::{APP_ICON, install_pngs};
 
 /// True when the running binary is the one in `~/.local/bin`.
 pub fn is_installed_copy(paths: &Paths, exe: &Path) -> bool {
@@ -45,6 +45,7 @@ pub fn render_desktop_entry(paths: &Paths) -> String {
 /// Copy `exe` to `~/.local/bin`, install the icon and the desktop entry. Every file is
 /// recorded in the ledger under [`Category::App`].
 pub fn install(paths: &Paths, exe: &Path) -> io::Result<()> {
+    let _guard = super::operation::exclusive(paths)?;
     let mut ledger = Ledger::load(&paths.ledger_file());
     let dest = paths.installed_binary();
     std::fs::create_dir_all(paths.local_bin())?;
@@ -67,7 +68,20 @@ pub fn install(paths: &Paths, exe: &Path) -> io::Result<()> {
 /// Remove the app's own files and its config directory. With `remove_office`, the Office
 /// launchers, default handlers and `~/.msoffice/` go too; otherwise Office stays usable.
 pub fn uninstall(paths: &Paths, remove_office: bool) -> io::Result<()> {
+    let _guard = super::operation::exclusive(paths)?;
+    uninstall_locked(paths, remove_office)
+}
+
+fn uninstall_locked(paths: &Paths, remove_office: bool) -> io::Result<()> {
     if remove_office {
+        if paths.root == Paths::from_env().root {
+            use crate::identity::store::{SecretKv, Store};
+            if let Err(e) = Store::new(SecretKv).clear_all() {
+                let warning = format!("Could not clear stored Office sign-ins. {e}");
+                log::warn!("{warning}");
+                let _ = std::process::Command::new("notify-send").args(["Office removal", &warning]).status();
+            }
+        }
         crate::desktop::remove_office_integration(paths)?;
         let runner = paths.active_runner_link();
         if runner.exists() {
@@ -78,10 +92,28 @@ pub fn uninstall(paths: &Paths, remove_office: bool) -> io::Result<()> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
+    } else if paths.prefix().is_dir() {
+        let install = super::config::Config::load(&paths.config_file()).config.install;
+        if install.office_installed && install.product_id.is_some() {
+            let mut state = crate::prefix::steps::State::load(&paths.prefix_state());
+            state.product_id = install.product_id;
+            state.save(&paths.prefix_state())?;
+        }
     }
     let mut ledger = Ledger::load(&paths.ledger_file());
     ledger.remove_category(Category::App)?;
     crate::desktop::refresh_databases(paths);
+    if !remove_office {
+        // Keep Office's ledger for a later uninstall, even if the installer is reinstalled.
+        for file in [paths.config_file(), paths.config_file().with_extension("toml.bak")] {
+            if let Err(e) = std::fs::remove_file(file)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                return Err(e);
+            }
+        }
+        return Ok(());
+    }
     match std::fs::remove_dir_all(&paths.config_dir) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -94,14 +126,16 @@ pub fn uninstall(paths: &Paths, remove_office: bool) -> io::Result<()> {
 /// entry and settings. After the ledger-driven removal, files with our exact names are swept
 /// too, so a lost or older ledger leaves nothing behind.
 pub fn remove_everything(paths: &Paths) -> io::Result<()> {
-    uninstall(paths, true)?;
+    let _guard = super::operation::exclusive(paths)?;
+    uninstall_locked(paths, true)?;
     sweep(paths)?;
     crate::desktop::refresh_databases(paths);
     Ok(())
 }
 
 fn sweep(paths: &Paths) -> io::Result<()> {
-    let office_ids: Vec<String> = App::ALL.iter().map(|a| entries::desktop_id(*a)).collect();
+    let mut office_ids: Vec<String> = App::ALL.iter().map(|a| entries::desktop_id(*a)).collect();
+    office_ids.push(crate::identity::HANDLER_ID.into());
     let mut files = vec![paths.installed_binary(), desktop_entry_path(paths)];
     files.extend(office_ids.iter().map(|id| paths.applications().join(id)));
     let mut icon_names: Vec<String> = App::ALL.iter().map(|a| entries::icon_name(*a)).collect();
@@ -159,13 +193,19 @@ mod tests {
         let office_entry = paths.applications().join("msoffice-word.desktop");
         let mut ledger = Ledger::load(&paths.ledger_file());
         ledger.record_file(&office_entry, Category::Office).unwrap();
+        ledger.record_mime("text/rtf", Some("previous.desktop".into()), "msoffice-word.desktop").unwrap();
+        std::fs::write(paths.config_file(), "foo").unwrap();
         std::fs::write(&office_entry, "x").unwrap();
 
         uninstall(&paths, false).unwrap();
         assert!(!paths.installed_binary().exists());
         assert!(!desktop_entry_path(&paths).exists());
         assert!(!paths.icons_hicolor().join("256x256/apps/linux-office-installer-suite.png").exists());
-        assert!(!paths.config_dir.exists());
+        assert!(!paths.config_file().exists());
+        let ledger = Ledger::load(&paths.ledger_file());
+        assert_eq!(ledger.files(Category::Office).count(), 1);
+        assert_eq!(ledger.files(Category::App).count(), 0);
+        assert_eq!(ledger.mime_defaults()[0].previous.as_deref(), Some("previous.desktop"));
         assert!(paths.prefix().exists() && office_entry.exists());
     }
 

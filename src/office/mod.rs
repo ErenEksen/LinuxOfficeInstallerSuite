@@ -13,7 +13,6 @@ use crate::core::paths::Paths;
 /// Uninstall Office: remove every recorded launcher, icon and default handler, then
 /// delete the prefix when `delete_prefix` is set (office-installation: Uninstall Office).
 pub fn uninstall_office(paths: &Paths, config: &SharedConfig, delete_prefix: bool) -> std::io::Result<()> {
-    crate::desktop::remove_office_integration(paths)?;
     if delete_prefix {
         let runner = paths.active_runner_link();
         crate::prefix::reset(paths, runner.exists().then_some(runner.as_path()))?;
@@ -21,6 +20,9 @@ pub fn uninstall_office(paths: &Paths, config: &SharedConfig, delete_prefix: boo
             c.install.office_installed = false;
             c.install.product_id = None;
         });
+    } else {
+        let _guard = crate::core::operation::exclusive(paths)?;
+        crate::desktop::remove_office_integration(paths)?;
     }
     Ok(())
 }
@@ -36,8 +38,7 @@ mod tests {
         let o16 = paths.prefix().join("drive_c/Program Files/Microsoft Office/root/Office16");
         std::fs::create_dir_all(&o16).unwrap();
         std::fs::write(o16.join("WINWORD.EXE"), "MZ").unwrap();
-        crate::desktop::install_office_integration(paths, &[detect::App::Word], false, &crate::core::Cancel::new())
-            .unwrap();
+        crate::desktop::install_office_integration(paths, &[detect::App::Word], false, &crate::core::Cancel::new()).unwrap();
         // A file of the user's own that must survive.
         let own = paths.applications().join("firefox.desktop");
         std::fs::write(&own, "[Desktop Entry]\n").unwrap();

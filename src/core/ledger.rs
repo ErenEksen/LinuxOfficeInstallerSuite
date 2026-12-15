@@ -119,11 +119,9 @@ impl Ledger {
         }
     }
 
-    /// Forget recorded MIME defaults (after they were restored). Returns them.
-    pub fn take_mime_defaults(&mut self) -> io::Result<Vec<MimeEntry>> {
-        let taken = std::mem::take(&mut self.mime_defaults);
-        self.save()?;
-        Ok(taken)
+    pub fn retain_mime_defaults(&mut self, keep: impl Fn(&MimeEntry) -> bool) -> io::Result<()> {
+        self.mime_defaults.retain(keep);
+        self.save()
     }
 
     #[cfg(test)]
@@ -184,8 +182,7 @@ mod tests {
         let mut ledger = Ledger::load(&path);
         assert_eq!(ledger.mime_defaults().len(), 2);
         assert_eq!(ledger.mime_defaults()[0].previous.as_deref(), Some("libreoffice-writer.desktop"));
-        let taken = ledger.take_mime_defaults().unwrap();
-        assert_eq!(taken.len(), 2);
+        ledger.retain_mime_defaults(|_| false).unwrap();
         assert!(Ledger::load(&path).is_empty());
     }
 }

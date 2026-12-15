@@ -72,10 +72,7 @@ pub fn parse(text: &str) -> LibSet {
 /// Locate `ldconfig`; on Debian it lives in `/sbin`, outside a normal user's `PATH`.
 fn ldconfig_path() -> Option<PathBuf> {
     which("ldconfig").or_else(|| {
-        ["/sbin/ldconfig", "/usr/sbin/ldconfig", "/usr/bin/ldconfig"]
-            .iter()
-            .map(PathBuf::from)
-            .find(|p| is_executable(p))
+        ["/sbin/ldconfig", "/usr/sbin/ldconfig", "/usr/bin/ldconfig"].iter().map(PathBuf::from).find(|p| is_executable(p))
     })
 }
 

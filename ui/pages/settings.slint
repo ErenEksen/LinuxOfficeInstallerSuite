@@ -36,7 +36,8 @@ export component SettingsPage inherits Rectangle {
                 header: "Set as default for Office files";
                 description: "Opens Word, Excel and PowerPoint documents with Office. Your previous defaults are restored when Office is uninstalled.";
                 ToggleSwitch {
-                    checked: AppState.default-handlers;
+                    checked <=> AppState.default-handlers;
+                    enabled: !AppState.busy;
                     toggled(v) => { AppState.set-default-handlers(v); }
                 }
             }
@@ -47,8 +48,83 @@ export component SettingsPage inherits Rectangle {
                 ComboBox {
                     width: 200px;
                     model: AppState.office-scales;
+                    enabled: !AppState.busy;
                     current-index <=> AppState.office-scale-index;
                     selected(i) => { AppState.set-office-scale(i); }
+                }
+            }
+            Rectangle { height: 12px; }
+            Text { text: "Office runtime"; font-size: Theme.body; font-weight: Theme.semibold; color: Theme.text; }
+            SettingsCard {
+                icon: "palette";
+                header: "Graphics driver";
+                description: "Native Wayland uses X11 when no Wayland session is available. Automatic lets Wine choose.";
+                ComboBox {
+                    width: 200px;
+                    enabled: !AppState.busy;
+                    model: ["Native Wayland", "X11 / XWayland", "Automatic"];
+                    current-index <=> AppState.graphics-driver;
+                    selected(i) => { AppState.graphics-driver = i; AppState.runtime-changed(); }
+                }
+            }
+            SettingsCard {
+                icon: "sliders";
+                header: "Use FSync";
+                description: "By default Wine chooses synchronization, including NTSync when available. FSync overrides that choice.";
+                ToggleSwitch {
+                    checked <=> AppState.fsync;
+                    enabled: !AppState.busy;
+                    toggled => { AppState.runtime-changed(); }
+                }
+            }
+            SettingsCard {
+                icon: "sliders";
+                header: "Enable the WebView2 sandbox";
+                description: "Off for Wine compatibility. Without sandboxing, embedded web content has less isolation. Enabling it may break add-ins or sign-in.";
+                ToggleSwitch {
+                    checked <=> AppState.sandbox-webview2;
+                    enabled: !AppState.busy;
+                    toggled => { AppState.runtime-changed(); }
+                }
+            }
+            SettingsCard {
+                icon: "sliders";
+                header: "Reduce Office diagnostic data";
+                description: "Request required data only for Microsoft 365 Apps for enterprise. Essential service traffic continues.";
+                ToggleSwitch {
+                    checked <=> AppState.required-diagnostics;
+                    enabled: !AppState.busy && AppState.supports-privacy;
+                    toggled => { AppState.runtime-changed(); }
+                }
+            }
+            SettingsCard {
+                icon: "sliders";
+                header: "Disable Office hardware acceleration";
+                description: "Troubleshooting only. This can prevent Word from starting, as reported in Bottles issue #500.";
+                ToggleSwitch {
+                    checked <=> AppState.software-rendering;
+                    enabled: !AppState.busy;
+                    toggled => { AppState.runtime-changed(); }
+                }
+            }
+            SettingsCard {
+                icon: "sliders";
+                header: "Wine diagnostic log";
+                description: "Write warnings and errors to ~/.msoffice/logs/wine.log. Logs can contain personal information.";
+                ToggleSwitch {
+                    checked <=> AppState.wine-diagnostics;
+                    enabled: !AppState.busy;
+                    toggled => { AppState.runtime-changed(); }
+                }
+            }
+            SettingsCard {
+                icon: "sliders";
+                header: "Eagle Tracing";
+                description: "Requires a compatible Soda runner. Tracing slows Office and can capture personal data. Keep the traces in ~/.msoffice/prefix/logs/runs private.";
+                ToggleSwitch {
+                    checked <=> AppState.eagle-tracing;
+                    enabled: !AppState.busy && (AppState.supports-eagle || AppState.eagle-tracing);
+                    toggled => { AppState.runtime-changed(); }
                 }
             }
             SettingsCard {
@@ -57,7 +133,7 @@ export component SettingsPage inherits Rectangle {
                 description: "Deletes the Wine prefix and the Office launchers. Wine runners and downloads are kept.";
                 Button {
                     text: "Reset prefix";
-                    enabled: !AppState.installing;
+                    enabled: !AppState.busy;
                     clicked => { AppState.dialog = "reset-prefix"; }
                 }
             }
@@ -76,17 +152,17 @@ export component SettingsPage inherits Rectangle {
                 description: "Removes this app, its menu entry and its settings. You choose separately whether Office stays installed.";
                 Button {
                     text: "Remove…";
-                    enabled: !AppState.installing && !AppState.removing;
+                    enabled: !AppState.busy;
                     clicked => { AppState.dialog-check = false; AppState.dialog = "remove-app"; }
                 }
             }
             SettingsCard {
                 icon: "trash";
                 header: "Remove everything";
-                description: "Deletes Office, the Wine prefix, Wine runners, downloads, logs, the Office launchers and file associations, this app and its settings. Nothing the app created is left behind.";
+                description: "Deletes Office, the Wine prefix, Wine runners, downloads, logs, the Office launchers and file associations, this app and its settings. Also clears stored Office sign-ins when the keyring is available.";
                 Button {
                     text: AppState.removing ? "Removing…" : "Remove everything…";
-                    enabled: !AppState.installing && !AppState.removing;
+                    enabled: !AppState.busy;
                     clicked => { AppState.dialog = "remove-everything"; }
                 }
             }
@@ -101,7 +177,7 @@ export component SettingsPage inherits Rectangle {
                     wrap: word-wrap;
                 }
                 Text {
-                    text: "No Microsoft binaries are shipped: the Office Deployment Tool, redistributables and fonts are downloaded at install time from Microsoft or public archives and checked against pinned checksums. The app never ships, generates or asks for product keys and contains no activation workarounds. Sign in with your own Microsoft account.";
+                    text: "The ODT archive, setup.exe, redistributables and fonts are checked against pinned hashes. Office payloads use Microsoft’s CDN and separate local integrity checks. The app never ships, generates or asks for product keys and contains no activation workarounds. Sign in with your own Microsoft account.";
                     font-size: Theme.caption;
                     color: Theme.text-secondary;
                     wrap: word-wrap;

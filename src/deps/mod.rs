@@ -71,9 +71,7 @@ impl Undetected {
                  them. Start this app inside `guix shell --container --emulate-fhs` with the 64-bit and 32-bit \
                  libraries listed below, then choose Check again."
             }
-            Undetected::Musl => {
-                "This system uses the musl C library. The Wine runner is built for glibc and cannot run here."
-            }
+            Undetected::Musl => "This system uses the musl C library. The Wine runner is built for glibc and cannot run here.",
             Undetected::Other => {
                 "No shared libraries were found: there is no loader cache (ldconfig) and the standard library \
                  directories hold none of the libraries below. Install them with your package manager, then \
@@ -164,10 +162,7 @@ fn missing_libs(libs: &[Lib], set: &LibSet, family: Family) -> Vec<Missing> {
         };
         for lib in libs.iter().filter(|l| l.needs(bits)) {
             if !present.contains(lib.soname) {
-                out.push(Missing {
-                    name: format!("{} ({})", lib.soname, bits.label()),
-                    package: lib.package(family, bits),
-                });
+                out.push(Missing { name: format!("{} ({})", lib.soname, bits.label()), package: lib.package(family, bits) });
             }
         }
     }
@@ -270,13 +265,7 @@ mod tests {
 
     #[test]
     fn disabled_repo_blocks_auto_install() {
-        let r = evaluate(
-            arch(),
-            &ldconfig::parse(BEFORE),
-            |_| true,
-            RepoStatus::Disabled { instructions: "x".into() },
-            false,
-        );
+        let r = evaluate(arch(), &ldconfig::parse(BEFORE), |_| true, RepoStatus::Disabled { instructions: "x".into() }, false);
         assert!(!r.can_auto_install());
     }
 

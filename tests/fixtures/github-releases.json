@@ -1,5 +1,107 @@
 [
  {
+  "tag_name": "soda-11.0-39-experimental",
+  "name": "Soda 11.0-39-experimental - Windows Escape",
+  "draft": false,
+  "prerelease": true,
+  "published_at": "2026-11-26T12:27:49Z",
+  "assets": [
+   {
+    "name": "SHA256SUMS",
+    "size": 442,
+    "browser_download_url": "https://github.com/bottlesdevs/wine/releases/download/soda-11.0-39-experimental/SHA256SUMS"
+   },
+   {
+    "name": "soda-11.0-39-experimental-aarch64-symbols.tar.xz",
+    "size": 342890752,
+    "browser_download_url": "https://github.com/bottlesdevs/wine/releases/download/soda-11.0-39-experimental/soda-11.0-39-experimental-aarch64-symbols.tar.xz"
+   },
+   {
+    "name": "soda-11.0-39-experimental-aarch64.tar.xz",
+    "size": 230264400,
+    "browser_download_url": "https://github.com/bottlesdevs/wine/releases/download/soda-11.0-39-experimental/soda-11.0-39-experimental-aarch64.tar.xz"
+   },
+   {
+    "name": "soda-11.0-39-experimental-x86_64-symbols.tar.xz",
+    "size": 254588796,
+    "browser_download_url": "https://github.com/bottlesdevs/wine/releases/download/soda-11.0-39-experimental/soda-11.0-39-experimental-x86_64-symbols.tar.xz"
+   },
+   {
+    "name": "soda-11.0-39-experimental-x86_64.tar.xz",
+    "size": 223205664,
+    "browser_download_url": "https://github.com/bottlesdevs/wine/releases/download/soda-11.0-39-experimental/soda-11.0-39-experimental-x86_64.tar.xz"
+   }
+  ]
+ },
+ {
+  "tag_name": "soda-11.0-38-experimental",
+  "name": "Soda 11.0-38-experimental - Windows Escape",
+  "draft": false,
+  "prerelease": true,
+  "published_at": "2026-11-08T15:22:10Z",
+  "assets": [
+   {
+    "name": "SHA256SUMS",
+    "size": 442,
+    "browser_download_url": "https://github.com/bottlesdevs/wine/releases/download/soda-11.0-38-experimental/SHA256SUMS"
+   },
+   {
+    "name": "soda-11.0-38-experimental-aarch64-symbols.tar.xz",
+    "size": 343007688,
+    "browser_download_url": "https://github.com/bottlesdevs/wine/releases/download/soda-11.0-38-experimental/soda-11.0-38-experimental-aarch64-symbols.tar.xz"
+   },
+   {
+    "name": "soda-11.0-38-experimental-aarch64.tar.xz",
+    "size": 227573100,
+    "browser_download_url": "https://github.com/bottlesdevs/wine/releases/download/soda-11.0-38-experimental/soda-11.0-38-experimental-aarch64.tar.xz"
+   },
+   {
+    "name": "soda-11.0-38-experimental-x86_64-symbols.tar.xz",
+    "size": 256322244,
+    "browser_download_url": "https://github.com/bottlesdevs/wine/releases/download/soda-11.0-38-experimental/soda-11.0-38-experimental-x86_64-symbols.tar.xz"
+   },
+   {
+    "name": "soda-11.0-38-experimental-x86_64.tar.xz",
+    "size": 222763224,
+    "browser_download_url": "https://github.com/bottlesdevs/wine/releases/download/soda-11.0-38-experimental/soda-11.0-38-experimental-x86_64.tar.xz"
+   }
+  ]
+ },
+ {
+  "tag_name": "soda-11.0-37-experimental",
+  "name": "Soda 11.0-37-experimental - Windows Escape",
+  "draft": false,
+  "prerelease": true,
+  "published_at": "2026-11-07T10:51:41Z",
+  "assets": [
+   {
+    "name": "SHA256SUMS",
+    "size": 442,
+    "browser_download_url": "https://github.com/bottlesdevs/wine/releases/download/soda-11.0-37-experimental/SHA256SUMS"
+   },
+   {
+    "name": "soda-11.0-37-experimental-aarch64-symbols.tar.xz",
+    "size": 343087312,
+    "browser_download_url": "https://github.com/bottlesdevs/wine/releases/download/soda-11.0-37-experimental/soda-11.0-37-experimental-aarch64-symbols.tar.xz"
+   },
+   {
+    "name": "soda-11.0-37-experimental-aarch64.tar.xz",
+    "size": 227611712,
+    "browser_download_url": "https://github.com/bottlesdevs/wine/releases/download/soda-11.0-37-experimental/soda-11.0-37-experimental-aarch64.tar.xz"
+   },
+   {
+    "name": "soda-11.0-37-experimental-x86_64-symbols.tar.xz",
+    "size": 256320468,
+    "browser_download_url": "https://github.com/bottlesdevs/wine/releases/download/soda-11.0-37-experimental/soda-11.0-37-experimental-x86_64-symbols.tar.xz"
+   },
+   {
+    "name": "soda-11.0-37-experimental-x86_64.tar.xz",
+    "size": 222785716,
+    "browser_download_url": "https://github.com/bottlesdevs/wine/releases/download/soda-11.0-37-experimental/soda-11.0-37-experimental-x86_64.tar.xz"
+   }
+  ]
+ },
+ {
   "tag_name": "soda-11.0-36-experimental",
   "name": "Soda 11.0-36-experimental - Windows Escape",
   "draft": false,

@@ -15,8 +15,7 @@ pub enum App {
 }
 
 impl App {
-    pub const ALL: [App; 7] =
-        [App::Word, App::Excel, App::PowerPoint, App::Outlook, App::OneNote, App::Access, App::Publisher];
+    pub const ALL: [App; 7] = [App::Word, App::Excel, App::PowerPoint, App::Outlook, App::OneNote, App::Access, App::Publisher];
 
     /// Wrapper argument and file-name suffix: `msoffice-<id>.desktop`.
     pub fn id(self) -> &'static str {
@@ -99,14 +98,14 @@ impl App {
                 "application/vnd.oasis.opendocument.text", // odt
             ],
             App::Excel => &[
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",    // xlsx
-                "application/vnd.ms-excel.sheet.macroEnabled.12",                       // xlsm
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", // xlsx
+                "application/vnd.ms-excel.sheet.macroEnabled.12",                    // xlsm
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.template", // xltx
-                "application/vnd.ms-excel.template.macroEnabled.12",                    // xltm
-                "application/vnd.ms-excel.sheet.binary.macroEnabled.12",                // xlsb
-                "application/vnd.ms-excel",                                             // xls, xlt
-                "text/csv",                                                             // csv
-                "application/vnd.oasis.opendocument.spreadsheet",                       // ods
+                "application/vnd.ms-excel.template.macroEnabled.12",                 // xltm
+                "application/vnd.ms-excel.sheet.binary.macroEnabled.12",             // xlsb
+                "application/vnd.ms-excel",                                          // xls, xlt
+                "text/csv",                                                          // csv
+                "application/vnd.oasis.opendocument.spreadsheet",                    // ods
             ],
             App::PowerPoint => &[
                 "application/vnd.openxmlformats-officedocument.presentationml.presentation", // pptx
@@ -126,28 +125,12 @@ impl App {
     }
 }
 
-/// `Office16` folders to search: 64-bit Office lives in `Program Files`, 32-bit Office
-/// in `Program Files (x86)`.
-pub fn office16_candidates(prefix: &Path) -> [PathBuf; 2] {
-    let c = prefix.join("drive_c");
-    [
-        c.join("Program Files/Microsoft Office/root/Office16"),
-        c.join("Program Files (x86)/Microsoft Office/root/Office16"),
-    ]
-}
+pub const OFFICE16: &str = "drive_c/Program Files/Microsoft Office/root/Office16";
+pub const OFFICE16_WINDOWS: &str = r"C:\Program Files\Microsoft Office\root\Office16";
 
-/// The `Office16` folder that holds an installation, if any.
 pub fn office16_dir(prefix: &Path) -> Option<PathBuf> {
-    office16_candidates(prefix).into_iter().find(|d| !scan(d).is_empty())
-}
-
-/// Windows path of an `Office16` folder found by [`office16_dir`].
-pub fn office16_windows_path(dir: &Path) -> &'static str {
-    if dir.to_string_lossy().contains("Program Files (x86)") {
-        r"C:\Program Files (x86)\Microsoft Office\root\Office16"
-    } else {
-        r"C:\Program Files\Microsoft Office\root\Office16"
-    }
+    let dir = prefix.join(OFFICE16);
+    (!scan(&dir).is_empty()).then_some(dir)
 }
 
 /// Find the app EXE in `dir`, matching case-insensitively.
@@ -193,17 +176,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         fake(tmp.path(), "Program Files", &["WINWORD.EXE", "excel.exe", "POWERPNT.EXE", "OUTLOOK.EXE", "ONENOTE.EXE"]);
         assert_eq!(detect(tmp.path()), [App::Word, App::Excel, App::PowerPoint, App::Outlook, App::OneNote]);
-        let dir = office16_dir(tmp.path()).unwrap();
-        assert_eq!(office16_windows_path(&dir), r"C:\Program Files\Microsoft Office\root\Office16");
     }
 
     #[test]
-    fn thirty_two_bit_and_empty() {
+    fn ignores_legacy_installations() {
         let tmp = tempfile::tempdir().unwrap();
-        assert!(detect(tmp.path()).is_empty());
         fake(tmp.path(), "Program Files (x86)", &["WINWORD.EXE"]);
-        assert_eq!(detect(tmp.path()), [App::Word]);
-        assert!(office16_windows_path(&office16_dir(tmp.path()).unwrap()).contains("(x86)"));
+        assert!(detect(tmp.path()).is_empty());
     }
 
     #[test]

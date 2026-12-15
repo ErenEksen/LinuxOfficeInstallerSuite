@@ -13,7 +13,7 @@ use crate::core::proc::{Cmd, capture, which};
 
 /// Current default desktop id for `mime`.
 pub fn query_default(mimeapps: &Path, mime: &str) -> Option<String> {
-    if which("xdg-mime").is_some() {
+    if mimeapps == crate::core::paths::Paths::from_env().mimeapps() && which("xdg-mime").is_some() {
         let (_, out) = capture(&Cmd::new("xdg-mime").args(["query", "default", mime])).ok()?;
         let id = out.trim();
         return (!id.is_empty()).then(|| id.to_string());
@@ -22,9 +22,8 @@ pub fn query_default(mimeapps: &Path, mime: &str) -> Option<String> {
 }
 
 fn set_default(mimeapps: &Path, desktop_id: &str, mime: &str) -> io::Result<()> {
-    if which("xdg-mime").is_some() {
-        let (status, _) =
-            capture(&Cmd::new("xdg-mime").args(["default", desktop_id, mime])).map_err(io::Error::other)?;
+    if mimeapps == crate::core::paths::Paths::from_env().mimeapps() && which("xdg-mime").is_some() {
+        let (status, _) = capture(&Cmd::new("xdg-mime").args(["default", desktop_id, mime])).map_err(io::Error::other)?;
         if status.success() {
             return Ok(());
         }
@@ -137,9 +136,10 @@ pub fn apply_defaults(mimeapps: &Path, ledger: &mut Ledger, desktop_id: &str, mi
     Ok(())
 }
 
-/// Restore every default recorded in the ledger, where ours is still the default.
-pub fn restore_defaults(mimeapps: &Path, ledger: &mut Ledger) -> io::Result<()> {
-    for entry in ledger.mime_defaults().to_vec() {
+/// Keep the sign-in callback and its history when opting out of document defaults.
+pub fn restore_defaults(mimeapps: &Path, ledger: &mut Ledger, include_identity: bool) -> io::Result<()> {
+    let keep = |entry: &crate::core::ledger::MimeEntry| !include_identity && entry.mime == crate::identity::HANDLER_MIME;
+    for entry in ledger.mime_defaults().iter().filter(|e| !keep(e)) {
         let current = query_default(mimeapps, &entry.mime);
         if current.as_deref() != Some(entry.ours.as_str()) {
             continue; // The user chose something else since; leave it.
@@ -149,13 +149,32 @@ pub fn restore_defaults(mimeapps: &Path, ledger: &mut Ledger) -> io::Result<()> 
             None => unset_default(mimeapps, &entry.ours, &entry.mime)?,
         }
     }
-    ledger.take_mime_defaults()?;
-    Ok(())
+    ledger.retain_mime_defaults(keep)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_opt_out_preserves_sign_in_until_uninstall() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = crate::core::paths::Paths::for_home(tmp.path());
+        let path = p.mimeapps();
+        let mut ledger = Ledger::load(&p.ledger_file());
+        use crate::identity::{HANDLER_ID, HANDLER_MIME};
+        set_default(&path, "original.desktop", HANDLER_MIME).unwrap();
+        apply_defaults(&path, &mut ledger, HANDLER_ID, &[HANDLER_MIME]).unwrap();
+        apply_defaults(&path, &mut ledger, "word.desktop", &["text/rtf"]).unwrap();
+        restore_defaults(&path, &mut ledger, false).unwrap();
+        assert_eq!(query_default(&path, "text/rtf"), None);
+        assert_eq!(query_default(&path, HANDLER_MIME).as_deref(), Some(HANDLER_ID));
+        let mut ledger = Ledger::load(&p.ledger_file());
+        assert_eq!(ledger.mime_defaults().len(), 1);
+        restore_defaults(&path, &mut ledger, true).unwrap();
+        assert_eq!(query_default(&path, HANDLER_MIME).as_deref(), Some("original.desktop"));
+        assert!(ledger.is_empty());
+    }
 
     #[test]
     fn edits_mimeapps_list() {

@@ -1,6 +1,7 @@
 pub mod config;
 pub mod download;
 pub mod ledger;
+pub mod operation;
 pub mod paths;
 pub mod proc;
 pub mod selfinstall;

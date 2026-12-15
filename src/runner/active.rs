@@ -73,8 +73,17 @@ pub fn active(paths: &Paths) -> Option<String> {
 
 /// Point `runners/active` at `tag` (atomically) and record it in the config.
 pub fn set_active(paths: &Paths, config: &mut Config, tag: &str) -> Result<(), ActiveError> {
-    if !is_runner_dir(&paths.runner(tag)) {
+    let _guard = crate::core::operation::exclusive(paths)?;
+    set_active_locked(paths, config, tag)
+}
+
+pub(super) fn set_active_locked(paths: &Paths, config: &mut Config, tag: &str) -> Result<(), ActiveError> {
+    super::check_glibc(tag)?;
+    if tag.contains('/') || tag.starts_with('.') || tag == ACTIVE_LINK || !is_runner_dir(&paths.runner(tag)) {
         return Err(ActiveError::NotInstalled(tag.into()));
+    }
+    if config.install.office_installed {
+        crate::desktop::launcher::upgrade(paths, config.runtime)?;
     }
     let link = paths.active_runner_link();
     let tmp = paths.runners().join(".active.tmp");
@@ -88,6 +97,7 @@ pub fn set_active(paths: &Paths, config: &mut Config, tag: &str) -> Result<(), A
 
 /// Delete an installed runner. The active one is refused.
 pub fn remove(paths: &Paths, tag: &str) -> Result<(), ActiveError> {
+    let _guard = crate::core::operation::exclusive(paths)?;
     if active(paths).as_deref() == Some(tag) {
         return Err(ActiveError::IsActive(tag.into()));
     }
@@ -106,9 +116,19 @@ pub fn reconcile(paths: &Paths, config: &mut Config) -> Option<String> {
         config.active_runner = Some(tag.clone());
         return Some(tag);
     }
+    config.active_runner.as_ref()?;
+    let Ok(_guard) = crate::core::operation::exclusive(paths) else { return None };
+    reconcile_locked(paths, config)
+}
+
+pub(super) fn reconcile_locked(paths: &Paths, config: &mut Config) -> Option<String> {
+    if let Some(tag) = active(paths) {
+        config.active_runner = Some(tag.clone());
+        return Some(tag);
+    }
     let wanted = config.active_runner.clone().filter(|t| is_runner_dir(&paths.runner(t)));
     match wanted {
-        Some(tag) => set_active(paths, config, &tag).ok().map(|_| tag),
+        Some(tag) => set_active_locked(paths, config, &tag).ok().map(|_| tag),
         None => {
             config.active_runner = None;
             None
@@ -131,24 +151,51 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::for_home(tmp.path());
         let mut cfg = Config::default();
-        fake_runner(&paths, "soda-11.0-32-experimental");
-        fake_runner(&paths, "soda-11.0-4-experimental");
+        let newer = "soda-test-32";
+        let older = "soda-test-4";
+        fake_runner(&paths, newer);
+        fake_runner(&paths, older);
         std::fs::create_dir_all(paths.runners().join(".installing-x")).unwrap();
-        assert_eq!(installed(&paths), ["soda-11.0-32-experimental", "soda-11.0-4-experimental"]);
+        assert_eq!(installed(&paths), [newer, older]);
         assert_eq!(active(&paths), None);
 
-        set_active(&paths, &mut cfg, "soda-11.0-32-experimental").unwrap();
-        assert_eq!(active(&paths).as_deref(), Some("soda-11.0-32-experimental"));
-        assert_eq!(cfg.active_runner.as_deref(), Some("soda-11.0-32-experimental"));
+        set_active(&paths, &mut cfg, newer).unwrap();
+        assert_eq!(active(&paths).as_deref(), Some(newer));
+        assert_eq!(cfg.active_runner.as_deref(), Some(newer));
         assert!(paths.active_runner_link().join("bin/wine").exists(), "link resolves");
         assert!(installed(&paths).iter().all(|t| t != "active"));
 
-        assert!(matches!(remove(&paths, "soda-11.0-32-experimental"), Err(ActiveError::IsActive(_))));
-        set_active(&paths, &mut cfg, "soda-11.0-4-experimental").unwrap();
-        remove(&paths, "soda-11.0-32-experimental").unwrap();
-        assert_eq!(installed(&paths), ["soda-11.0-4-experimental"]);
+        assert!(matches!(remove(&paths, newer), Err(ActiveError::IsActive(_))));
+        set_active(&paths, &mut cfg, older).unwrap();
+        remove(&paths, newer).unwrap();
+        assert_eq!(installed(&paths), [older]);
         assert!(matches!(set_active(&paths, &mut cfg, "nope"), Err(ActiveError::NotInstalled(_))));
         assert!(matches!(remove(&paths, "active"), Err(ActiveError::NotInstalled(_)) | Err(ActiveError::IsActive(_))));
+    }
+
+    #[test]
+    fn upgrade_preserves_prefix_and_rollback_and_respects_launch_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::for_home(tmp.path());
+        paths.ensure_layout().unwrap();
+        let sentinel = paths.prefix().join("keep");
+        std::fs::write(&sentinel, b"saved").unwrap();
+        let old = "soda-test-36";
+        let new = "soda-test-39";
+        fake_runner(&paths, old);
+        fake_runner(&paths, new);
+        let mut cfg = Config::default();
+        set_active(&paths, &mut cfg, old).unwrap();
+        let launch = crate::core::operation::launch(&paths).unwrap();
+        assert!(set_active(&paths, &mut cfg, new).is_err());
+        assert!(remove(&paths, new).is_err());
+        drop(launch);
+        set_active(&paths, &mut cfg, new).unwrap();
+        assert_eq!(active(&paths).as_deref(), Some(new));
+        set_active(&paths, &mut cfg, old).unwrap();
+        assert_eq!(active(&paths).as_deref(), Some(old));
+        assert_eq!(installed(&paths), [new, old]);
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"saved");
     }
 
     #[test]

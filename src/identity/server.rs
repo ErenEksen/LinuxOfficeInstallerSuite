@@ -17,8 +17,8 @@ use regex::Regex;
 
 use super::protocol::*;
 use super::provider::{
-    AuthError, AuthResult, Browser, Http, PERSONAL_TENANT, Provider, client_for_caller, normalize_client_id, peer_uid,
-    readable, tenant_of,
+    AuthError, AuthResult, Browser, Http, PERSONAL_TENANT, Provider, client_for_caller, normalize_client_id, peer_uid, readable,
+    tenant_of,
 };
 use super::store::Kv;
 
@@ -74,7 +74,13 @@ fn describe(req: &Message, reply: &Message) -> String {
         _ => "unknown",
     };
     let mut line = format!("{op} #{}", req.request_id);
-    for (id, name) in [(FIELD_CLIENT_ID, "client"), (FIELD_CALLER_ID, "caller"), (FIELD_AUTHORITY, "authority"), (FIELD_SCOPES, "scopes"), (FIELD_PROMPT, "prompt")] {
+    for (id, name) in [
+        (FIELD_CLIENT_ID, "client"),
+        (FIELD_CALLER_ID, "caller"),
+        (FIELD_AUTHORITY, "authority"),
+        (FIELD_SCOPES, "scopes"),
+        (FIELD_PROMPT, "prompt"),
+    ] {
         if let Some(v) = req.fields.get(&id) {
             line.push_str(&format!(" {name}={:?}", String::from_utf8_lossy(v)));
         }
@@ -137,7 +143,9 @@ impl<K: Kv, H: Http, B: Browser> Server<K, H, B> {
         }
         let allowed: &[u16] = match req.opcode {
             OP_PING => &[],
-            OP_AUTHORIZE => &[FIELD_CLIENT_ID, FIELD_CALLER_ID, FIELD_SCOPES, FIELD_AUTHORITY, FIELD_LOGIN_HINT, FIELD_POLICY, FIELD_PROMPT],
+            OP_AUTHORIZE => {
+                &[FIELD_CLIENT_ID, FIELD_CALLER_ID, FIELD_SCOPES, FIELD_AUTHORITY, FIELD_LOGIN_HINT, FIELD_POLICY, FIELD_PROMPT]
+            }
             OP_GET_TOKEN => &[FIELD_CLIENT_ID, FIELD_SCOPES, FIELD_AUTHORITY, FIELD_ACCOUNT_ID],
             OP_CLEAR => &[FIELD_CLIENT_ID, FIELD_ACCOUNT_ID],
             OP_LIST_ACCOUNTS => &[FIELD_CLIENT_ID, FIELD_AUTHORITY],
@@ -321,12 +329,7 @@ mod tests {
     use crate::identity::provider::tests::{OFFICE, provider};
 
     fn req(opcode: u16, fields: &[(u16, &str)]) -> Message {
-        Message {
-            opcode,
-            request_id: 9,
-            status: 0,
-            fields: fields.iter().map(|(k, v)| (*k, v.as_bytes().to_vec())).collect(),
-        }
+        Message { opcode, request_id: 9, status: 0, fields: fields.iter().map(|(k, v)| (*k, v.as_bytes().to_vec())).collect() }
     }
 
     #[test]
@@ -352,7 +355,11 @@ mod tests {
         let s = Server { provider: provider(tmp.path()) };
         let auth = req(
             OP_AUTHORIZE,
-            &[(FIELD_CALLER_ID, "2B379600-B42B-4FE9-A59C-A312FB934935"), (FIELD_SCOPES, "openid"), (FIELD_AUTHORITY, "https://login.microsoftonline.com/common")],
+            &[
+                (FIELD_CALLER_ID, "2B379600-B42B-4FE9-A59C-A312FB934935"),
+                (FIELD_SCOPES, "openid"),
+                (FIELD_AUTHORITY, "https://login.microsoftonline.com/common"),
+            ],
         );
         let r = s.dispatch(&auth, &|| false);
         assert_eq!(r.status, STATUS_OK, "{:?}", r.text(FIELD_ERROR));
